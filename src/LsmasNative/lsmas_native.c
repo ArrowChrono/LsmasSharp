@@ -1856,6 +1856,15 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     return 0;
 }
 
+static int strict_repeat_failed( const lwlibav_video_output_handler_t *vohp, int requested_mode, int indexed_repeat_flag )
+{
+    /* Indexing clears the repeat flag when CFR supersedes it, even for a single
+     * timestamped picture with no interval to convert. A field order mismatch
+     * can instead leave the number of the offending picture in the flag. */
+    return requested_mode == 1 && indexed_repeat_flag != 0
+        && vohp->repeat_requested && !vohp->repeat_control && !vohp->vfr2cfr;
+}
+
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     const char *file_path_utf8,
     const lsmas_video_open_options_t *options,
@@ -1982,16 +1991,11 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
         return NULL;
     }
 
-    /* Eliminate silent failure: if repeat=1, then fail if repeat is requested but not applied.
-       This matches VapourSynth/LWLibavSource behavior. */
-    if( requested_repeat_mode == 1 && !opt.vfr2cfr.active )
+    if( strict_repeat_failed( h->vohp, requested_repeat_mode, opt.apply_repeat_flag ) )
     {
-        if( h->vohp->repeat_requested && !h->vohp->repeat_control )
-        {
-            set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
-            lsmas_video_close( h );
-            return NULL;
-        }
+        set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
+        lsmas_video_close( h );
+        return NULL;
     }
 
     lwlibav_video_set_log_handler( h->vdhp, &lh );
@@ -2268,14 +2272,11 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         return NULL;
     }
 
-    if( requested_repeat_mode == 1 && !opt.vfr2cfr.active )
+    if( strict_repeat_failed( h->vohp, requested_repeat_mode, opt.apply_repeat_flag ) )
     {
-        if( h->vohp->repeat_requested && !h->vohp->repeat_control )
-        {
-            set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
-            lsmas_video_close( h );
-            return NULL;
-        }
+        set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
+        lsmas_video_close( h );
+        return NULL;
     }
 
     /* Video provider init */

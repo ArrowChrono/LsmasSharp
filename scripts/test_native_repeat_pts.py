@@ -13,14 +13,32 @@ SOURCE_FRAMES = 300
 SOURCE_PTS = [i * 1001 // 30 + (1500 if i >= 120 else 0) for i in range(SOURCE_FRAMES)]
 
 
+class VideoOptions(c.Structure):
+    _fields_ = [
+        ("stream_index", c.c_int32), ("threads", c.c_int32), ("seek_mode", c.c_int32),
+        ("seek_threshold", c.c_int32), ("direct_rendering", c.c_int32), ("fpsnum", c.c_int32),
+        ("fpsden", c.c_int32), ("variable_info", c.c_int32), ("output_format", c.c_char_p),
+        ("decoder", c.c_char_p), ("prefer_hw", c.c_int32), ("ff_loglevel", c.c_int32),
+        ("cache_index", c.c_int32), ("cachefile", c.c_char_p), ("cachedir", c.c_char_p),
+        ("soft_reset", c.c_int32), ("framelist", c.c_int32), ("repeat", c.c_int32), ("dominance", c.c_int32),
+    ]
+
+
+class VideoInfo(c.Structure):
+    _fields_ = [(name, c.c_int32) for name in ("width", "height", "num_frames", "fps_num", "fps_den")]
+
+
 class NativeRepeatPtsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.native = c.CDLL(str(ARGS.native_library.resolve()))
         handle, error = c.c_void_p, c.POINTER(c.c_void_p)
         for name, result, arguments in (
-            ("lsmas_video_open_utf8", handle, [c.c_char_p, c.c_void_p, error]),
+            ("lsmas_video_open_utf8", handle, [c.c_char_p, c.POINTER(VideoOptions), error]),
+            ("lsmas_av_open_utf8", handle, [c.c_char_p, c.POINTER(VideoOptions), c.c_void_p, error]),
             ("lsmas_video_close", None, [handle]),
+            ("lsmas_av_close", None, [handle]),
+            ("lsmas_video_get_info", c.c_int, [handle, c.POINTER(VideoInfo), error]),
             ("lsmas_video_get_frame_pts", c.c_int64, [handle, c.c_int32, error]),
             ("lsmas_video_get_pts_list", c.c_int32, [handle, c.POINTER(c.c_int64), c.c_int32, error]),
             ("lsmas_free", None, [c.c_void_p]),
@@ -45,7 +63,7 @@ class NativeRepeatPtsTests(unittest.TestCase):
         if error:
             message = c.string_at(error).decode("utf-8", errors="replace")
             self.native.lsmas_free(error)
-            self.fail(message)
+            raise RuntimeError(message)
         return result
 
     def read_pts(self, stream, expected_count):
@@ -72,6 +90,58 @@ class NativeRepeatPtsTests(unittest.TestCase):
                 return single
             finally:
                 self.native.lsmas_video_close(handle)
+
+    def repeat_transport_stream(self, count):
+        stream = bytearray(self.mpeg2)
+        for offset in self.picture_flags[:count]:
+            stream[offset] |= 0x02
+        return subprocess.check_output([
+            "ffmpeg", "-v", "error", "-fflags", "+genpts", "-r", "30000/1001", "-f", "mpegvideo", "-i", "pipe:0",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.25", "-map", "0:v", "-map", "1:a",
+            "-c:v", "copy", "-c:a", "mp2", "-frames:v", str(count), "-muxdelay", "0", "-f", "mpegts", "pipe:1",
+        ], input=stream, timeout=15)
+
+    def open_forced_fps(self, path, repeat, with_audio):
+        options = VideoOptions(stream_index=-1, threads=1, seek_threshold=10, fpsnum=25, fpsden=1, repeat=repeat)
+        name = str(path).encode("utf-8")
+        if with_audio:
+            handle = self.call(self.native.lsmas_av_open_utf8, name, c.byref(options), None)
+            close = self.native.lsmas_av_close
+        else:
+            handle = self.call(self.native.lsmas_video_open_utf8, name, c.byref(options))
+            close = self.native.lsmas_video_close
+        self.assertTrue(handle)
+        try:
+            info = VideoInfo()
+            self.assertEqual(0, self.call(self.native.lsmas_video_get_info, handle, c.byref(info)))
+            return info.fps_num, info.fps_den
+        finally:
+            close(handle)
+
+    def test_strict_repeat_when_forced_fps_is_unavailable(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = pathlib.Path(temp)
+            timed, single, untimed = (directory / name for name in ("timed.ts", "single.ts", "untimed.ts"))
+            stream = bytearray(self.repeat_transport_stream(8))
+            timed.write_bytes(stream)
+            single.write_bytes(self.repeat_transport_stream(1))
+            # Remove the video PES timestamps, retaining the header size with stuffing.
+            video_packets = list(re.finditer(b"\x00\x00\x01\xe0", stream))
+            self.assertEqual(8, len(video_packets))
+            for packet in video_packets:
+                start = packet.start()
+                self.assertTrue(stream[start + 7] & 0x80)
+                stream[start + 7] = 0
+                length = stream[start + 8]
+                stream[start + 9:start + 9 + length] = b"\xff" * length
+            untimed.write_bytes(stream)
+            for with_audio in (False, True):
+                with self.subTest(with_audio=with_audio):
+                    self.assertEqual((25, 1), self.open_forced_fps(timed, 1, with_audio))
+                    self.assertEqual((30000, 1001), self.open_forced_fps(single, 1, with_audio))
+                    self.assertEqual((30000, 1001), self.open_forced_fps(untimed, 2, with_audio))
+                    with self.assertRaisesRegex(RuntimeError, "repeat requested by input video, but unable to obey"):
+                        self.open_forced_fps(untimed, 1, with_audio)
 
     def test_late_duplicate_selects_output_cadence_for_the_whole_clip(self):
         for first_repeat in (260, SOURCE_FRAMES - 1):
