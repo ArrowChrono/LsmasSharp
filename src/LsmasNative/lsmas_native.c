@@ -1856,13 +1856,17 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     return 0;
 }
 
-static int strict_repeat_failed( const lwlibav_video_output_handler_t *vohp, int requested_mode, int indexed_repeat_flag )
+static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, int cfr_requested )
 {
-    /* Indexing clears the repeat flag when CFR supersedes it, even for a single
-     * timestamped picture with no interval to convert. A field order mismatch
-     * can instead leave the number of the offending picture in the flag. */
-    return requested_mode == 1 && indexed_repeat_flag != 0
-        && vohp->repeat_requested && !vohp->repeat_control && !vohp->vfr2cfr;
+    const lwlibav_video_output_handler_t *vohp = h->vohp;
+    if( requested_mode != 1 || !vohp->repeat_requested )
+        return 0;
+    if( vohp->repeat_control || vohp->vfr2cfr )
+        return vohp->frame_count == 0;
+
+    /* A single timestamped picture has no interval to convert. Keep its source PTS. */
+    return !(cfr_requested && h->vdhp->frame_count == 1 && !h->lwh.raw_demuxer
+          && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
 }
 
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
@@ -1991,7 +1995,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h->vohp, requested_repeat_mode, opt.apply_repeat_flag ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );
@@ -2272,7 +2276,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h->vohp, requested_repeat_mode, opt.apply_repeat_flag ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );

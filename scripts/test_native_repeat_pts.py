@@ -2,11 +2,13 @@
 
 import argparse
 import ctypes as c
+import json
 import pathlib
 import re
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 
 
 SOURCE_FRAMES = 300
@@ -38,6 +40,7 @@ class NativeRepeatPtsTests(unittest.TestCase):
             ("lsmas_av_open_utf8", handle, [c.c_char_p, c.POINTER(VideoOptions), c.c_void_p, error]),
             ("lsmas_video_close", None, [handle]),
             ("lsmas_av_close", None, [handle]),
+            ("lsmas_audio_get_samples", c.c_int64, [handle, c.c_void_p, c.c_int64, c.c_int64, error]),
             ("lsmas_video_get_info", c.c_int, [handle, c.POINTER(VideoInfo), error]),
             ("lsmas_video_get_frame_pts", c.c_int64, [handle, c.c_int32, error]),
             ("lsmas_video_get_pts_list", c.c_int32, [handle, c.POINTER(c.c_int64), c.c_int32, error]),
@@ -91,18 +94,35 @@ class NativeRepeatPtsTests(unittest.TestCase):
             finally:
                 self.native.lsmas_video_close(handle)
 
-    def repeat_transport_stream(self, count):
-        stream = bytearray(self.mpeg2)
+    def repeated_pictures(self, count):
+        # Stop before the next picture so muxing can continue to the end of the audio.
+        end = self.mpeg2.index(b"\x00\x00\x01\x00", self.picture_flags[count - 1])
+        stream = bytearray(self.mpeg2[:end])
         for offset in self.picture_flags[:count]:
             stream[offset] |= 0x02
+        return stream
+
+    def mux_video_and_audio(self, pictures, muxer, *options):
         return subprocess.check_output([
             "ffmpeg", "-v", "error", "-fflags", "+genpts", "-r", "30000/1001", "-f", "mpegvideo", "-i", "pipe:0",
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.25", "-map", "0:v", "-map", "1:a",
-            "-c:v", "copy", "-c:a", "mp2", "-frames:v", str(count), "-muxdelay", "0", "-f", "mpegts", "pipe:1",
-        ], input=stream, timeout=15)
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.25", "-map", "0:v", "-map", "1:a", "-c:v", "copy",
+            "-c:a", "flac" if muxer == "matroska" else "mp2", *options, "-f", muxer, "pipe:1",
+        ], input=pictures, timeout=15)
 
-    def open_forced_fps(self, path, repeat, with_audio):
-        options = VideoOptions(stream_index=-1, threads=1, seek_threshold=10, fpsnum=25, fpsden=1, repeat=repeat)
+    def without_video_timestamps(self, media):
+        stream = bytearray(media)
+        # Replace the MPEG-2 video PES optional headers with stuffing of the same length.
+        packets = [m.start() for m in re.finditer(b"\x00\x00\x01\xe0", stream)]
+        self.assertTrue(any(stream[start + 7] & 0x80 for start in packets))
+        for start in packets:
+            stream[start + 7] = 0
+            length = stream[start + 8]
+            stream[start + 9:start + 9 + length] = b"\xff" * length
+        return stream
+
+    @contextmanager
+    def open_video(self, path, with_audio, repeat=1, fps=25):
+        options = VideoOptions(stream_index=-1, threads=1, seek_threshold=10, fpsnum=fps, fpsden=1, repeat=repeat)
         name = str(path).encode("utf-8")
         if with_audio:
             handle = self.call(self.native.lsmas_av_open_utf8, name, c.byref(options), None)
@@ -114,34 +134,68 @@ class NativeRepeatPtsTests(unittest.TestCase):
         try:
             info = VideoInfo()
             self.assertEqual(0, self.call(self.native.lsmas_video_get_info, handle, c.byref(info)))
-            return info.fps_num, info.fps_den
+            yield handle, info
         finally:
             close(handle)
 
-    def test_strict_repeat_when_forced_fps_is_unavailable(self):
+    def test_forced_fps_on_a_single_timestamped_picture(self):
         with tempfile.TemporaryDirectory() as temp:
-            directory = pathlib.Path(temp)
-            timed, single, untimed = (directory / name for name in ("timed.ts", "single.ts", "untimed.ts"))
-            stream = bytearray(self.repeat_transport_stream(8))
+            path = pathlib.Path(temp) / "single.mkv"
+            path.write_bytes(self.mux_video_and_audio(self.repeated_pictures(1), "matroska", "-live", "1"))
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "format=format_name:packet=pts",
+                "-of", "json", str(path),
+            ], timeout=15))
+            self.assertIn("matroska", probe["format"]["format_name"].split(","))
+            self.assertEqual(1, len(probe["packets"]))
+            pts = probe["packets"][0]["pts"]
+            for with_audio in (False, True):
+                with self.subTest(with_audio=with_audio), self.open_video(path, with_audio) as (handle, info):
+                    self.assertEqual((1, 30000, 1001), (info.num_frames, info.fps_num, info.fps_den))
+                    self.assertEqual(pts, self.call(self.native.lsmas_video_get_frame_pts, handle, 0))
+                    if with_audio:
+                        sample = c.c_float()  # The fixture has one mono audio stream.
+                        self.assertEqual(1, self.call(self.native.lsmas_audio_get_samples, handle, c.byref(sample), 128, 1))
+
+    def test_forced_fps_and_best_effort_on_transport_streams(self):
+        with tempfile.TemporaryDirectory() as temp:
+            timed = pathlib.Path(temp) / "timed.ts"
+            untimed = pathlib.Path(temp) / "untimed.ts"
+            stream = self.mux_video_and_audio(self.repeated_pictures(8), "mpegts")
             timed.write_bytes(stream)
-            single.write_bytes(self.repeat_transport_stream(1))
-            # Remove the video PES timestamps, retaining the header size with stuffing.
-            video_packets = list(re.finditer(b"\x00\x00\x01\xe0", stream))
-            self.assertEqual(8, len(video_packets))
-            for packet in video_packets:
-                start = packet.start()
-                self.assertTrue(stream[start + 7] & 0x80)
-                stream[start + 7] = 0
-                length = stream[start + 8]
-                stream[start + 9:start + 9 + length] = b"\xff" * length
-            untimed.write_bytes(stream)
+            untimed.write_bytes(self.without_video_timestamps(stream))
             for with_audio in (False, True):
                 with self.subTest(with_audio=with_audio):
-                    self.assertEqual((25, 1), self.open_forced_fps(timed, 1, with_audio))
-                    self.assertEqual((30000, 1001), self.open_forced_fps(single, 1, with_audio))
-                    self.assertEqual((30000, 1001), self.open_forced_fps(untimed, 2, with_audio))
+                    with self.open_video(timed, with_audio) as (_, info):
+                        self.assertEqual((25, 1), (info.fps_num, info.fps_den))
+                        self.assertGreater(info.num_frames, 0)
+                    with self.open_video(untimed, with_audio, repeat=2) as (_, info):
+                        self.assertEqual((8, 30000, 1001), (info.num_frames, info.fps_num, info.fps_den))
                     with self.assertRaisesRegex(RuntimeError, "repeat requested by input video, but unable to obey"):
-                        self.open_forced_fps(untimed, 1, with_audio)
+                        with self.open_video(untimed, with_audio):
+                            self.fail("Strict open accepted missing video timestamps")
+
+    def test_strict_repeat_requires_a_usable_output_timeline(self):
+        with tempfile.TemporaryDirectory() as temp:
+            pictures = self.repeated_pictures(8)
+            program_stream = self.mux_video_and_audio(pictures, "vob")
+            duplicate_pts = self.mux_video_and_audio(pictures, "matroska", "-live", "1",
+                                                     "-bsf:v", "setts=ts=0:time_base=1/1000")
+            for name, data, repeated_count in (
+                ("single.m2v", self.repeated_pictures(1), 2),
+                ("raw.m2v", pictures, 16),
+                ("untimed.mpg", self.without_video_timestamps(program_stream), 16),
+                ("duplicate.mkv", duplicate_pts, 16),
+            ):
+                path = pathlib.Path(temp) / name
+                path.write_bytes(data)
+                for with_audio in (False, True):
+                    with self.subTest(fixture=name, with_audio=with_audio):
+                        with self.open_video(path, with_audio, fps=0) as (_, info):
+                            self.assertEqual(repeated_count, info.num_frames)
+                        with self.assertRaisesRegex(RuntimeError, "repeat requested by input video, but unable to obey"):
+                            with self.open_video(path, with_audio) as (_, info):
+                                self.fail(f"Strict 25 fps open returned {info.num_frames} frames at {info.fps_num}/{info.fps_den} fps")
 
     def test_late_duplicate_selects_output_cadence_for_the_whole_clip(self):
         for first_repeat in (260, SOURCE_FRAMES - 1):
