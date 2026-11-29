@@ -36,7 +36,7 @@ jobs:
         run: python3 scripts/build_hoe_native.py --github-env >> "$GITHUB_ENV"
 
       - name: Setup pinned Zig
-        uses: mlugg/setup-zig@v2
+        uses: xyzzylabs/setup-zig@c0fdcf100ed8a4e5619d2bf55fae0bf0dab9ba0a # v1.0.7
         with:
           version: ${{ env.ZIG_VERSION }}
 
