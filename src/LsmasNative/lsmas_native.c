@@ -166,6 +166,7 @@ struct lsmas_handle_t
     char preferred_audio_decoder_names_buf[PREFERRED_DECODER_NAMES_BUFSIZE];
     const char **preferred_audio_decoder_names;
     lsmas_video_info_t info;
+    int has_repeat_duplicates;
     lsmas_audio_info_t audio_info;
     int audio_info_valid;
     int audio_sync_to_video;
@@ -837,6 +838,22 @@ oom:
     return NULL;
 }
 
+static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp, uint32_t output_count )
+{
+    if( !vohp->repeat_control || !vohp->frame_order_list )
+        return 0;
+
+    const uint32_t count = MIN( vohp->frame_order_count, output_count );
+    for( uint32_t i = 1; i < count; i++ )
+    {
+        const lw_video_frame_order_t *a = &vohp->frame_order_list[i];
+        const lw_video_frame_order_t *b = &vohp->frame_order_list[i + 1];
+        if( a->top == b->top && a->bottom == b->bottom )
+            return 1;
+    }
+    return 0;
+}
+
 static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt )
 {
     int64_t fps_num = 25;
@@ -891,6 +908,7 @@ static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt
             TRACE( "clamp_tail: clamp to %u frames", (unsigned)num_frames );
         }
     }
+    h->has_repeat_duplicates = !h->vohp->vfr2cfr && has_repeat_duplicates( h->vohp, num_frames );
     h->info.num_frames = (int32_t)num_frames;
     h->info.fps_num    = (int32_t)fps_num;
     h->info.fps_den    = (int32_t)fps_den;
@@ -1392,26 +1410,6 @@ static void apply_ff_loglevel( int32_t ff_loglevel )
         av_log_set_level( AV_LOG_TRACE );
 }
 
-static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp )
-{
-    if( !vohp || !vohp->repeat_control || !vohp->frame_order_list || vohp->frame_count < 2 )
-        return 0;
-
-    uint32_t limit = vohp->frame_count;
-    if( limit > 256 )
-        limit = 256;
-
-    for( uint32_t i = 2; i <= limit; i++ )
-    {
-        const lw_video_frame_order_t *a = &vohp->frame_order_list[i - 1];
-        const lw_video_frame_order_t *b = &vohp->frame_order_list[i];
-        if( a->top == b->top && a->bottom == b->bottom )
-            return 1;
-    }
-
-    return 0;
-}
-
 static int64_t calc_cfr_delta_pts( AVRational time_base, int64_t fps_num, int64_t fps_den )
 {
     if( time_base.num == 0 || time_base.den == 0 || fps_num <= 0 || fps_den <= 0 )
@@ -1445,9 +1443,8 @@ static int64_t get_video_output_pts( const lsmas_handle_t *h, uint32_t output_fr
         return base_ts + (int64_t)(output_frame_number - 1) * delta;
     }
 
-    if( vohp->repeat_control && has_repeat_duplicates( vohp ) )
+    if( h->has_repeat_duplicates )
     {
-        /* Repeat control duplicates pictures/fields; output timeline is effectively CFR. */
         int64_t base_ts = (vdhp->min_ts != AV_NOPTS_VALUE) ? vdhp->min_ts
                       : (vdhp->frame_count >= 1 ? vdhp->frame_list[1].pts : 0);
         int64_t delta = calc_cfr_delta_pts( vdhp->time_base, (int64_t)h->info.fps_num, (int64_t)h->info.fps_den );
