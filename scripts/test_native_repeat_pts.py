@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 
 SOURCE_FRAMES = 300
+SOURCE_FRAME_RATE = "30000/1001"
 SOURCE_PTS = [i * 1001 // 30 + (1500 if i >= 120 else 0) for i in range(SOURCE_FRAMES)]
 
 
@@ -51,7 +52,7 @@ class NativeRepeatPtsTests(unittest.TestCase):
 
         # Low-delay MPEG-2 gives each picture identical PTS and DTS in the source.
         cls.mpeg2 = subprocess.check_output([
-            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=30000/1001",
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"color=s=32x32:r={SOURCE_FRAME_RATE}",
             "-frames:v", str(SOURCE_FRAMES), "-c:v", "mpeg2video", "-flags", "+low_delay", "-bf", "0", "-threads", "1",
             "-f", "mpeg2video", "pipe:1",
         ], timeout=15)
@@ -72,11 +73,20 @@ class NativeRepeatPtsTests(unittest.TestCase):
     def read_pts(self, stream, expected_count):
         with tempfile.TemporaryDirectory() as temp:
             path = pathlib.Path(temp) / "repeat.mkv"
-            # The gap before the first repeat distinguishes source PTS from output CFR.
+            # setts needs millisecond ticks for the 1.5 s gap that distinguishes source PTS from output CFR.
             subprocess.run([
-                "ffmpeg", "-v", "error", "-f", "mpegvideo", "-i", "pipe:0", "-c:v", "copy",
-                "-bsf:v", r"setts=ts=floor(N*1001/30)+1500*gte(N\,120):time_base=1/1000", str(path),
+                "ffmpeg", "-v", "error", "-f", "mpegvideo", "-framerate", SOURCE_FRAME_RATE, "-i", "pipe:0",
+                "-c:v", "copy", "-time_base:v", "1/1000", "-bsf:v", r"setts=ts=floor(N*1001/30)+1500*gte(N\,120)",
+                str(path),
             ], input=stream, check=True, timeout=15)
+            probe = json.loads(subprocess.check_output([
+                "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                "stream=time_base,avg_frame_rate:packet=pts", "-of", "json", str(path),
+            ], timeout=15))
+            video = probe["streams"][0]
+            self.assertEqual("1/1000", video["time_base"], "Unexpected fixture time base")
+            self.assertEqual(SOURCE_FRAME_RATE, video["avg_frame_rate"], "Unexpected fixture frame rate")
+            self.assertEqual(SOURCE_PTS, [packet["pts"] for packet in probe["packets"]], "Unexpected fixture PTS")
             # Default video options enable repeat control and leave the frame rate unforced.
             handle = self.call(self.native.lsmas_video_open_utf8, str(path).encode("utf-8"), None)
             self.assertTrue(handle)
@@ -104,7 +114,7 @@ class NativeRepeatPtsTests(unittest.TestCase):
 
     def mux_video_and_audio(self, pictures, muxer, *options):
         return subprocess.check_output([
-            "ffmpeg", "-v", "error", "-fflags", "+genpts", "-r", "30000/1001", "-f", "mpegvideo", "-i", "pipe:0",
+            "ffmpeg", "-v", "error", "-fflags", "+genpts", "-r", SOURCE_FRAME_RATE, "-f", "mpegvideo", "-i", "pipe:0",
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=0.25", "-map", "0:v", "-map", "1:a", "-c:v", "copy",
             "-c:a", "flac" if muxer == "matroska" else "mp2", *options, "-f", muxer, "pipe:1",
         ], input=pictures, timeout=15)
