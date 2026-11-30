@@ -9,6 +9,7 @@ TestResults/
 
 # Generated index files (embed absolute input paths)
 *.lwi
+*.lwi.dovi
 
 # .NET build outputs
 **/bin/
