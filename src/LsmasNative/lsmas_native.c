@@ -865,11 +865,12 @@ static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp, ui
     return 0;
 }
 
-static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt )
+static int update_info( lsmas_handle_t *h, int requested_repeat_mode, const lwlibav_option_t *opt )
 {
     int64_t fps_num = 25;
     int64_t fps_den = 1;
-    lwlibav_video_setup_timestamp_info( &h->lwh, h->vdhp, h->vohp, &fps_num, &fps_den, opt->repeat );
+    const int repeat_mode = LSMAS_LSW_VARIANT_HOE ? requested_repeat_mode : opt->apply_repeat_flag;
+    lwlibav_video_setup_timestamp_info( &h->lwh, h->vdhp, h->vohp, &fps_num, &fps_den, repeat_mode );
     h->info.width      = h->vohp->output_width;
     h->info.height     = h->vohp->output_height;
 
@@ -1911,11 +1912,15 @@ static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, 
     return rc;
 }
 
-static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, int cfr_requested )
+static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, const lwlibav_option_t *opt )
 {
     const lwlibav_video_output_handler_t *vohp = h->vohp;
     if( requested_mode != 1 || !vohp->repeat_requested )
         return 0;
+#if !LSMAS_LSW_VARIANT_HOE
+    /* Akarin clears apply_repeat_flag during indexing when forced FPS takes precedence. */
+    return vohp->frame_count == 0 || (opt->apply_repeat_flag == 1 && !vohp->repeat_control);
+#else
     /* A raw demuxer can synthesize timestamps for CFR conversion even when
        the input has no timeline. Strict repeat then requires an actual repeat order. */
     if( h->lwh.raw_demuxer && !vohp->repeat_control )
@@ -1924,7 +1929,8 @@ static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, in
         return vohp->frame_count == 0;
 
     /* A single timestamped picture has no interval to convert. Keep its source PTS. */
-    return !(cfr_requested && h->vdhp->frame_count == 1 && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+    return !(opt->vfr2cfr.active && h->vdhp->frame_count == 1 && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+#endif
 }
 
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
@@ -2058,7 +2064,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, &opt ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );
@@ -2138,7 +2144,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     lwlibav_video_force_seek( h->vdhp );
     TRACE( "lsmasnative: video_force_seek ok" );
     TRACE( "lsmasnative: update_info start" );
-    update_info( h, &opt_in );
+    update_info( h, requested_repeat_mode, &opt );
     TRACE( "lsmasnative: update_info ok" );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
@@ -2343,7 +2349,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, &opt ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );
@@ -2432,7 +2438,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     }
 
     lwlibav_video_force_seek( h->vdhp );
-    update_info( h, &vopt_in );
+    update_info( h, requested_repeat_mode, &opt );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
 

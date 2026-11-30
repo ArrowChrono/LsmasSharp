@@ -42,7 +42,9 @@ class NativeRepeatPtsTests(unittest.TestCase):
             ("lsmas_video_close", None, [handle]),
             ("lsmas_av_close", None, [handle]),
             ("lsmas_audio_get_samples", c.c_int64, [handle, c.c_void_p, c.c_int64, c.c_int64, error]),
+            ("lsmas_get_versions_json_utf8", handle, [error]),
             ("lsmas_video_get_info", c.c_int, [handle, c.POINTER(VideoInfo), error]),
+            ("lsmas_video_seek_frame", c.c_int, [handle, c.c_int32, error]),
             ("lsmas_video_get_frame_pts", c.c_int64, [handle, c.c_int32, error]),
             ("lsmas_video_get_pts_list", c.c_int32, [handle, c.POINTER(c.c_int64), c.c_int32, error]),
             ("lsmas_free", None, [c.c_void_p]),
@@ -185,17 +187,26 @@ class NativeRepeatPtsTests(unittest.TestCase):
                         with self.open_video(untimed, with_audio):
                             self.fail("Strict open accepted missing video timestamps")
 
-    def test_strict_repeat_requires_a_usable_output_timeline(self):
+    def test_strict_repeat_with_forced_fps(self):
+        versions = self.call(self.native.lsmas_get_versions_json_utf8)
+        self.assertTrue(versions)
+        try:
+            ffmpeg_remote = json.loads(c.string_at(versions))["ffmpeg"]["git_url"].removesuffix(".git")
+            is_akarin = ffmpeg_remote == "https://github.com/AkarinVS/FFmpeg"
+        finally:
+            self.native.lsmas_free(versions)
+
         with tempfile.TemporaryDirectory() as temp:
             pictures = self.repeated_pictures(8)
             program_stream = self.mux_video_and_audio(pictures, "vob")
             duplicate_pts = self.mux_video_and_audio(pictures, "matroska", "-live", "1",
                                                      "-bsf:v", "setts=ts=0:time_base=1/1000")
-            for name, data, repeated_count in (
-                ("single.m2v", self.repeated_pictures(1), 2),
-                ("raw.m2v", pictures, 16),
-                ("untimed.mpg", self.without_video_timestamps(program_stream), 16),
-                ("duplicate.mkv", duplicate_pts, 16),
+            # Outputs of Akarin's LWLibavSource on the same fixtures with repeat=1 and fpsnum=25.
+            for name, data, repeated_count, akarin_output in (
+                ("single.m2v", self.repeated_pictures(1), 2, (1, 30000, 1001)),
+                ("raw.m2v", pictures, 16, (13, 25, 1)),
+                ("untimed.mpg", self.without_video_timestamps(program_stream), 16, None),
+                ("duplicate.mkv", duplicate_pts, 16, (8, 55, 2)),
             ):
                 path = pathlib.Path(temp) / name
                 path.write_bytes(data)
@@ -203,9 +214,15 @@ class NativeRepeatPtsTests(unittest.TestCase):
                     with self.subTest(fixture=name, with_audio=with_audio):
                         with self.open_video(path, with_audio, fps=0) as (_, info):
                             self.assertEqual(repeated_count, info.num_frames)
-                        with self.assertRaisesRegex(RuntimeError, "repeat requested by input video, but unable to obey"):
-                            with self.open_video(path, with_audio) as (_, info):
-                                self.fail(f"Strict 25 fps open returned {info.num_frames} frames at {info.fps_num}/{info.fps_den} fps")
+                        if is_akarin and akarin_output is not None:
+                            with self.open_video(path, with_audio) as (handle, info):
+                                self.assertEqual(akarin_output, (info.num_frames, info.fps_num, info.fps_den))
+                                for i in range(info.num_frames):
+                                    self.assertEqual(0, self.call(self.native.lsmas_video_seek_frame, handle, i))
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "repeat requested by input video, but unable to obey"):
+                                with self.open_video(path, with_audio) as (_, info):
+                                    self.fail(f"Strict 25 fps open returned {info.num_frames} frames at {info.fps_num}/{info.fps_den} fps")
 
     def test_late_duplicate_selects_output_cadence_for_the_whole_clip(self):
         for first_repeat in (260, SOURCE_FRAMES - 1):
