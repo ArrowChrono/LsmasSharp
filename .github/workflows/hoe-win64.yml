@@ -2,20 +2,20 @@ name: hoe-win64
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/hoe-win64.yml
-      - .gitmodules
-      - third_party/l-smash-works
-      - scripts/**
-      - src/LsmasNative/**
-  pull_request:
-    paths:
-      - .github/workflows/hoe-win64.yml
-      - .gitmodules
-      - third_party/l-smash-works
-      - scripts/**
-      - src/LsmasNative/**
+  # push:
+  #   paths:
+  #     - .github/workflows/hoe-win64.yml
+  #     - .gitmodules
+  #     - third_party/l-smash-works
+  #     - scripts/**
+  #     - src/LsmasNative/**
+  # pull_request:
+  #   paths:
+  #     - .github/workflows/hoe-win64.yml
+  #     - .gitmodules
+  #     - third_party/l-smash-works
+  #     - scripts/**
+  #     - src/LsmasNative/**
 
 permissions:
   contents: read

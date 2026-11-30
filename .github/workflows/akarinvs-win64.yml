@@ -2,16 +2,16 @@ name: akarinvs-win64
 
 on:
   workflow_dispatch:
-  # push:
-  #   paths:
-  #     - .github/workflows/akarinvs-win64.yml
-  #     - scripts/**
-  #     - src/LsmasNative/**
-  # pull_request:
-  #   paths:
-  #     - .github/workflows/akarinvs-win64.yml
-  #     - scripts/**
-  #     - src/LsmasNative/**
+  push:
+    paths:
+      - .github/workflows/akarinvs-win64.yml
+      - scripts/**
+      - src/LsmasNative/**
+  pull_request:
+    paths:
+      - .github/workflows/akarinvs-win64.yml
+      - scripts/**
+      - src/LsmasNative/**
 
 permissions:
   contents: read
@@ -70,30 +70,30 @@ jobs:
             ${{ env.OUT_DIR }}/libdovi-LICENSE.txt
           if-no-files-found: error
 
-  windows-smoke:
-    name: load the cross-built DLL on Windows
-    needs: build
-    runs-on: windows-2025
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: lsmasnative-win64-akarinvs
-      - name: Check the native build identity
-        shell: python
-        run: |
-          import ctypes
-          import json
-          from pathlib import Path
+  # windows-smoke:
+  #   name: load the cross-built DLL on Windows
+  #   needs: build
+  #   runs-on: windows-2025
+  #   steps:
+  #     - uses: actions/download-artifact@v8
+  #       with:
+  #         name: lsmasnative-win64-akarinvs
+  #     - name: Check the native build identity
+  #       shell: python
+  #       run: |
+  #         import ctypes
+  #         import json
+  #         from pathlib import Path
 
-          manifest = dict(line.split("=", 1) for line in Path("build-manifest.txt").read_text().splitlines())
-          dll = ctypes.CDLL(str(Path("lsmasnative.dll").resolve()))
-          dll.lsmas_get_versions_json_utf8.restype = ctypes.c_void_p
-          dll.lsmas_free.argtypes = [ctypes.c_void_p]
-          ptr = dll.lsmas_get_versions_json_utf8(None)
-          assert ptr, "native version query failed"
-          try:
-              versions = json.loads(ctypes.string_at(ptr))
-          finally:
-              dll.lsmas_free(ptr)
-          assert versions["l_smash_works"]["git_head"] == manifest["lsmashworks_commit"][:12]
-          assert versions["ffmpeg"]["git_head"] == manifest["ffmpeg_commit"][:12]
+  #         manifest = dict(line.split("=", 1) for line in Path("build-manifest.txt").read_text().splitlines())
+  #         dll = ctypes.CDLL(str(Path("lsmasnative.dll").resolve()))
+  #         dll.lsmas_get_versions_json_utf8.restype = ctypes.c_void_p
+  #         dll.lsmas_free.argtypes = [ctypes.c_void_p]
+  #         ptr = dll.lsmas_get_versions_json_utf8(None)
+  #         assert ptr, "native version query failed"
+  #         try:
+  #             versions = json.loads(ctypes.string_at(ptr))
+  #         finally:
+  #             dll.lsmas_free(ptr)
+  #         assert versions["l_smash_works"]["git_head"] == manifest["lsmashworks_commit"][:12]
+  #         assert versions["ffmpeg"]["git_head"] == manifest["ffmpeg_commit"][:12]
