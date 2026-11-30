@@ -148,6 +148,85 @@ class CacheTests(unittest.TestCase):
         self.assertTrue(self.side.is_file())
         self.assertEqual(original_index, (self.index.read_bytes(), self.index.stat().st_mtime_ns))
 
+    def test_unmarked_hevc_late_rpu(self):
+        media = self.dir / "late-rpu.mp4"
+        subprocess.run(["ffmpeg", "-v", "error", "-i", str(ARGS.dv_media), "-map", "0:v:0", "-frames:v", "48",
+                        "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-tag:v", "hvc1", "-strict", "strict", str(media)],
+                       check=True, timeout=20)
+        probe = json.loads(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                            "stream_side_data=side_data_type:packet=pos,size:frame=pkt_pos", "-of", "json", str(media)], timeout=20))
+        self.assertNotIn("DOVI configuration record", [s["side_data_type"] for s in probe["streams"][0].get("side_data_list", [])])
+        packets = [row for row in probe["packets_and_frames"] if row["type"] == "packet"]
+        frames = [int(row["pkt_pos"]) for row in probe["packets_and_frames"] if row["type"] == "frame"]
+        if len(packets) < 3:
+            self.skipTest("late-RPU seek coverage needs a multi-frame DV clip")
+        self.assertEqual(len(frames), len(packets))
+        reference = Native(ARGS.reference_library) if ARGS.reference_library else self.native
+        with reference.open(media, self.dir / "original.lwi") as (h, count, _):
+            self.assertEqual(len(frames), count)
+            expected = [reference.read(h, i) for i in range(count)]
+
+        # Equal-sized filler NALs preserve all VCL data, timestamps and packet positions through B-frame reordering.
+        with media.open("r+b") as file:
+            for packet in packets[:min(17, count // 2)]:
+                start, size = int(packet["pos"]), int(packet["size"])
+                file.seek(start)
+                data = file.read(size)
+                pos, removed = 0, 0
+                while pos < size:
+                    length = int.from_bytes(data[pos:pos + 4], "big")
+                    pos += 4
+                    self.assertTrue(2 <= length <= size - pos)
+                    if data[pos] >> 1 & 63 == 62:
+                        self.assertGreaterEqual(length, 3)
+                        file.seek(start + pos)
+                        file.write(b"\x4c\x01" + b"\xff" * (length - 3) + b"\x80")
+                        removed += 1
+                    pos += length
+                self.assertEqual(1, removed)
+                expected[frames.index(start)] = None
+
+        def check_frames(h, order):
+            for n in order:
+                frame = self.native.acquire(h, n)
+                try:
+                    status, value = self.native.metadata(frame)
+                    if expected[n] is None:
+                        self.assertEqual((1, 0), (status, value.valid), n)
+                    else:
+                        self.assertEqual((0, 1), (status, value.valid), n)
+                        self.assertEqual(expected[n], bytes(value), n)
+                finally:
+                    self.native.dll.lsmas_video_release_frame(frame)
+
+        with self.native.open(media, self.index) as (h, _, messages):
+            self.assertTrue(self.side.is_file(), "fresh indexing missed the in-band RPU")
+            check_frames(h, range(count))
+            self.assertTrue(self.side.is_file())
+            self.assertEqual([], messages, "a fresh LWI already reads all packets")
+        snapshot = self.index.read_bytes(), self.index.stat().st_mtime_ns
+        saved = self.side.read_bytes()
+        first = next(i for i, value in enumerate(expected) if value is not None)
+        order = [count - 1, 0, first, first - 1, count - 1, first]
+        for companion in (b"truncated", None, saved):
+            if companion is None:
+                self.side.unlink()
+            else:
+                self.side.write_bytes(companion)
+            if companion == saved:
+                os.utime(self.side, (1700000000, 1700000000))
+            with self.native.open(media, self.index) as (h, _, _):
+                check_frames(h, order)
+            if companion == saved:
+                self.assertEqual(1700000000000000000, self.side.stat().st_mtime_ns)
+            self.assertEqual(saved, self.side.read_bytes())
+            self.assertEqual(snapshot, (self.index.read_bytes(), self.index.stat().st_mtime_ns))
+        disabled = self.dir / "disabled.lwi"
+        with self.native.open(media, disabled, cache=False) as (h, _, _):
+            check_frames(h, order)
+        self.assertFalse(disabled.exists())
+        self.assertFalse(disabled.with_suffix(".lwi.dovi").exists())
+
     def test_container_display_matrix_on_native_frame(self):
         probe = subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
                                          "stream_side_data=side_data_type,displaymatrix", "-of", "json",

@@ -1882,13 +1882,15 @@ static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, 
 {
 #if LSMAS_LSW_VARIANT_HOE
     (void)opt;
-    int rc = lwlibav_video_find_first_valid_frame( h->vdhp );
 #else
-    /* An existing LWI bypasses the packet observer. Inspect the first packet
-       the decoder already needs, including for untagged HEVC with an RPU. */
-    int rc = lwlibav_video_find_first_valid_frame_with_probe( h->vdhp,
-        h->dovi.inspected ? NULL : lsmas_dovi_select, &h->dovi );
+    int setup = lsmas_dovi_setup( &h->dovi, h->vdhp, opt );
+    if( setup < 0 )
+    {
+        set_av_error_message( error_message, setup, "Could not initialize Dolby Vision frame metadata" );
+        return -1;
+    }
 #endif
+    int rc = lwlibav_video_find_first_valid_frame( h->vdhp );
     if( rc < 0 )
     {
         set_error_message( error_message, h->last_error ? h->last_error : "Failed to find the first valid video frame." );
@@ -1905,12 +1907,9 @@ static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, 
         memcpy( h->stream_display_matrix, matrix, sizeof(h->stream_display_matrix) );
         h->has_stream_display_matrix = 1;
     }
-    if( h->dovi.index )
-    {
-        rc = lsmas_dovi_prepare( &h->dovi, h->vdhp, h->lwh.file_path, opt, g_tls_progress_cb, g_tls_progress_userdata );
-        if( rc < 0 )
-            set_av_error_message( error_message, rc, "Could not prepare Dolby Vision frame metadata" );
-    }
+    rc = lsmas_dovi_prepare( &h->dovi, h->vdhp, h->lwh.file_path, g_tls_progress_cb, g_tls_progress_userdata );
+    if( rc < 0 )
+        set_av_error_message( error_message, rc, "Could not prepare Dolby Vision frame metadata" );
 #endif
     return rc;
 }
@@ -3959,18 +3958,20 @@ LSMAS_NATIVE_API int lsmas_video_acquire_avframe(
         }
         memcpy( matrix->data, handle->stream_display_matrix, sizeof(handle->stream_display_matrix) );
     }
-    if( handle->dovi.index )
+    if( handle->dovi.detected )
     {
+        int rc = lsmas_dovi_prepare( &handle->dovi, handle->vdhp, handle->lwh.file_path, NULL, NULL );
         /* The decoder already chose a source picture for VFR-to-CFR and repeat. */
         uint32_t picture = handle->vohp->vfr2cfr ? handle->vdhp->last_ts_frame_number : frame_number;
         if( handle->vohp->repeat_control )
             picture = handle->vohp->frame_order_list[picture].top;
         if( picture < handle->vdhp->first_valid_frame_number )
             picture = handle->vdhp->first_valid_frame_number;
-        int rc = lsmas_dovi_copy_frame( handle->dovi.index, picture, &h->dovi );
+        if( rc >= 0 )
+            rc = lsmas_dovi_copy_frame( handle->dovi.index, picture, &h->dovi );
         if( rc < 0 )
         {
-            set_av_error_message( error_message, rc, "Could not copy Dolby Vision frame metadata" );
+            set_av_error_message( error_message, rc, "Could not get Dolby Vision frame metadata" );
             lsmas_video_release_frame( h );
             return -1;
         }

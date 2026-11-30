@@ -74,7 +74,6 @@ _Static_assert(sizeof(cache_header) == 64 && sizeof(frame_entry) == 24 && sizeof
 struct lsmas_dovi_index {
     packet_rpu *packets;
     uint32_t packet_count, packet_capacity;
-    int length_size;
     frame_entry *frames;
     uint32_t frame_count;
     lsmas_dovi_metadata_t *maps;
@@ -91,16 +90,24 @@ static void discard_packets( lsmas_dovi_index *index )
     index->packet_capacity = index->packet_count = 0;
 }
 
+static void free_index( lsmas_dovi_index **owned )
+{
+    lsmas_dovi_index *index = *owned;
+    if( index )
+    {
+        discard_packets( index );
+        av_free( index->frames );
+        av_free( index->maps );
+        av_free( index->slots );
+        av_freep( owned );
+    }
+}
+
 void lsmas_dovi_close( lsmas_dovi_track *track )
 {
-    lsmas_dovi_index *index = track->index;
-    if( !index )
-        return;
-    discard_packets( index );
-    av_free( index->frames );
-    av_free( index->maps );
-    av_free( index->slots );
-    av_freep( &track->index );
+    free_index( &track->index );
+    av_free( track->cache_path );
+    *track = (lsmas_dovi_track){ 0 };
 }
 
 static int hvcc_length_size( const uint8_t *extra, int size )
@@ -163,7 +170,7 @@ static int find_rpu( const AVPacket *pkt, int length_size, const uint8_t **nal, 
     return *nal != NULL;
 }
 
-int lsmas_dovi_select( void *opaque, const AVStream *stream, const AVPacket *first )
+int lsmas_dovi_select( void *opaque, const AVStream *stream )
 {
     lsmas_dovi_track *track = opaque;
     lsmas_dovi_close( track );
@@ -173,23 +180,13 @@ int lsmas_dovi_select( void *opaque, const AVStream *stream, const AVPacket *fir
         return 0;
     int size = 0;
     const AVDOVIDecoderConfigurationRecord *conf = (const void *)av_stream_get_side_data( stream, AV_PKT_DATA_DOVI_CONF, &size );
-    int length_size = hvcc_length_size( par->extradata, par->extradata_size );
+    track->length_size = hvcc_length_size( par->extradata, par->extradata_size );
     if( conf && size >= (int)sizeof(*conf) )
     {
         if( !conf->rpu_present_flag )
             return 0;
+        track->detected = 1;
     }
-    else
-    {
-        const uint8_t *nal;
-        int nal_size;
-        if( find_rpu( first, length_size, &nal, &nal_size ) != 1 )
-            return 0;
-    }
-    track->index = av_mallocz( sizeof(*track->index) );
-    if( !track->index )
-        return AVERROR(ENOMEM);
-    track->index->length_size = length_size;
     return 1;
 }
 
@@ -206,7 +203,30 @@ static void *grow_array( void *items, size_t item_size, uint32_t *capacity )
 
 int lsmas_dovi_collect( void *opaque, const AVPacket *pkt )
 {
-    lsmas_dovi_index *index = ((lsmas_dovi_track *)opaque)->index;
+    lsmas_dovi_track *track = opaque;
+    int extra_size = 0;
+    const uint8_t *extra = av_packet_get_side_data( pkt, AV_PKT_DATA_NEW_EXTRADATA, &extra_size );
+    if( extra )
+        track->length_size = hvcc_length_size( extra, extra_size );
+    const uint8_t *nal;
+    int size;
+    int rc = find_rpu( pkt, track->length_size, &nal, &size );
+    if( !track->detected && rc != 1 )
+    {
+        if( track->leading_packets == UINT32_MAX )
+            return AVERROR_INVALIDDATA;
+        ++track->leading_packets;
+        return 0;
+    }
+    track->detected = 1;
+    lsmas_dovi_index *index = track->index;
+    if( !index )
+    {
+        index = av_mallocz( sizeof(*index) );
+        if( !index )
+            return AVERROR(ENOMEM);
+        track->index = index;
+    }
     if( index->packet_count == index->packet_capacity )
     {
         packet_rpu *grown = grow_array( index->packets, sizeof(*grown), &index->packet_capacity );
@@ -214,13 +234,6 @@ int lsmas_dovi_collect( void *opaque, const AVPacket *pkt )
             return AVERROR(ENOMEM);
         index->packets = grown;
     }
-    int extra_size = 0;
-    const uint8_t *extra = av_packet_get_side_data( pkt, AV_PKT_DATA_NEW_EXTRADATA, &extra_size );
-    if( extra )
-        index->length_size = hvcc_length_size( extra, extra_size );
-    const uint8_t *nal;
-    int size;
-    int rc = find_rpu( pkt, index->length_size, &nal, &size );
     packet_rpu item = { .size = rc < 0 ? -1 : size, .pos = pkt->pos };
     if( rc > 0 )
     {
@@ -279,9 +292,9 @@ static int store_mapping( lsmas_dovi_index *index, lsmas_dovi_metadata_t *map, f
     return 0;
 }
 
-static int resolve_frames( lsmas_dovi_index *index, const lwlibav_video_decode_handler_t *video )
+static int resolve_frames( lsmas_dovi_index *index, uint32_t leading_packets, const lwlibav_video_decode_handler_t *video )
 {
-    if( index->packet_count != video->frame_count )
+    if( leading_packets > video->frame_count || index->packet_count != video->frame_count - leading_packets )
         return AVERROR_INVALIDDATA;
     index->frames = av_calloc( video->frame_count, sizeof(*index->frames) );
     if( !index->frames )
@@ -292,12 +305,14 @@ static int resolve_frames( lsmas_dovi_index *index, const lwlibav_video_decode_h
     for( uint32_t i = 0; i < video->frame_count; ++i )
     {
         const video_frame_info_t *picture = &video->frame_list[i + 1];
-        if( !picture->sample_number || picture->sample_number > index->packet_count )
+        if( !picture->sample_number || picture->sample_number > video->frame_count )
         {
             rc = AVERROR_INVALIDDATA;
             break;
         }
-        packet_rpu *rpu = &index->packets[picture->sample_number - 1];
+        if( picture->sample_number <= leading_packets )
+            continue;
+        packet_rpu *rpu = &index->packets[picture->sample_number - leading_packets - 1];
         if( picture->file_offset >= 0 && rpu->pos >= 0 && picture->file_offset != rpu->pos )
         {
             rc = AVERROR_INVALIDDATA;
@@ -491,6 +506,8 @@ static int scan_existing_media( lsmas_dovi_track *track, lwlibav_video_decode_ha
         rc = AVERROR_INVALIDDATA;
         goto done;
     }
+    const AVCodecParameters *par = format->streams[video->stream_index]->codecpar;
+    track->length_size = hvcc_length_size( par->extradata, par->extradata_size );
     for( unsigned i = 0; i < format->nb_streams; ++i )
         if( i != (unsigned)video->stream_index )
             format->streams[i]->discard = AVDISCARD_ALL;
@@ -521,42 +538,93 @@ done:
     return rc;
 }
 
-int lsmas_dovi_prepare( lsmas_dovi_track *track, lwlibav_video_decode_handler_t *video,
-                        const char *media_path, lwlibav_option_t *options,
-                        lsmas_progress_callback_t progress, void *userdata )
+static int probe_decode_packet( void *opaque, const AVCodecContext *decoder, const AVPacket *packet )
 {
-    lsmas_dovi_index *index = track->index;
-    if( !video->frame_count || !video->frame_list )
-        return AVERROR_INVALIDDATA;
-    cache_key key = { "LSDOVI01", options->source_size, options->source_mtime, options->source_hash,
-                      0, (uint32_t)video->stream_index, video->frame_count };
-    char *path = NULL;
+    lsmas_dovi_track *track = opaque;
+    int extra_size = 0;
+    const uint8_t *extra = av_packet_get_side_data( packet, AV_PKT_DATA_NEW_EXTRADATA, &extra_size );
+    int length_size = extra ? hvcc_length_size( extra, extra_size )
+                            : hvcc_length_size( decoder->extradata, decoder->extradata_size );
+    const uint8_t *nal;
+    int size;
+    track->detected = find_rpu( packet, length_size, &nal, &size ) == 1;
+    return track->detected;
+}
+
+int lsmas_dovi_setup( lsmas_dovi_track *track, lwlibav_video_decode_handler_t *video, lwlibav_option_t *options )
+{
+    if( track->inspected )
+    {
+        if( !track->detected ) /* A fresh LWI already examined the selected stream to EOF. */
+            return 0;
+    }
+    else
+    {
+        const AVStream *stream = video->format->streams[video->stream_index];
+        if( !lsmas_dovi_select( track, stream ) )
+            return 0;
+        if( !track->detected )
+        {
+            /* A stock LWI does not record RPUs. Probe only packets already needed by the decoder. */
+            video->packet_observer = track;
+            video->probe_packet = probe_decode_packet;
+        }
+    }
     if( !options->no_create_index )
     {
-        path = companion_path( options );
-        if( !path )
+        track->cache_path = companion_path( options );
+        if( !track->cache_path )
             return AVERROR(ENOMEM);
+        track->source_size = options->source_size;
+        track->source_mtime = options->source_mtime;
+        track->source_hash = options->source_hash;
+    }
+    return 0;
+}
+
+int lsmas_dovi_prepare( lsmas_dovi_track *track, lwlibav_video_decode_handler_t *video, const char *media_path,
+                        lsmas_progress_callback_t progress, void *userdata )
+{
+    if( !track->detected || (track->index && track->index->frames) )
+        return 0;
+    if( !video->frame_count || !video->frame_list )
+        return AVERROR_INVALIDDATA;
+    cache_key key = { "LSDOVI01", track->source_size, track->source_mtime, track->source_hash,
+                      0, (uint32_t)video->stream_index, video->frame_count };
+    const char *path = track->cache_path;
+    if( path )
+    {
         XXH64_state_t order;
         XXH64_reset( &order, 0 );
         for( uint32_t i = 0; i < video->frame_count; ++i )
             XXH64_update( &order, &video->frame_list[i + 1].sample_number, sizeof(uint32_t) );
         key.order_hash = XXH64_digest( &order );
     }
+    lsmas_dovi_index *index = track->index;
     int rc = 0;
-    if( !index->packet_count )
+    if( !index )
     {
-        if( path && (rc = read_cache( index, path, &key )) != 0 )
-        {
-            av_free( path );
-            return rc == 1 ? 0 : rc;
-        }
-        rc = scan_existing_media( track, video, media_path, progress, userdata );
+        index = av_mallocz( sizeof(*index) );
+        if( !index )
+            return AVERROR(ENOMEM);
+        track->index = index;
+        if( path )
+            rc = read_cache( index, path, &key );
+        if( rc == 1 )
+            return 0;
+        if( rc == 0 )
+            rc = scan_existing_media( track, video, media_path, progress, userdata );
     }
     if( rc >= 0 )
-        rc = resolve_frames( index, video );
-    if( rc >= 0 && path && !publish_cache( path, index, &key ) )
+        rc = resolve_frames( index, track->leading_packets, video );
+    if( rc < 0 )
+    {
+        /* A retry after cancellation or a read error must start at packet zero. */
+        free_index( &track->index );
+        track->leading_packets = 0;
+    }
+    else if( path && !publish_cache( path, index, &key ) )
         av_log( NULL, AV_LOG_WARNING, "lsmasnative: could not persist Dolby Vision cache; using in-memory metadata\n" );
-    av_free( path );
     return rc;
 }
 

@@ -77,7 +77,7 @@ bit-identical synthesis across arbitrary decoder seeks.
 
 For HEVC sources with Dolby Vision metadata, Akarin decodes the base layer and exposes each picture's resolved mapping and display metadata through `lsmas_video_frame_get_dovi_metadata`. Frame requests can arrive in any order. Profile 7 FEL reconstruction is outside this preview path.
 
-The first index build collects RPUs during the regular packet scan. With caching enabled, the result is stored alongside the standard `.lwi` in `.lwi.dovi`. Opening an existing, usable `.lwi` with a missing or invalid companion scans the video packets once to rebuild the companion. The standard index remains compatible with the same Akarin L-SMASH-Works index version. For HEVC without a container DV configuration, the selected track's first packet is checked for an RPU during the normal read. If it has none, ordinary decoding continues without a DV scan or companion.
+A fresh `.lwi` collects in-band RPUs during the regular HEVC packet scan, including the first RPU that appears midstream. With caching enabled, resolved metadata is stored in a separate `.lwi.dovi` companion. When an existing `.lwi` is reused, the container configuration or an RPU in a packet needed for decoding identifies Dolby Vision. The first frame request that needs the metadata can rebuild a missing or invalid companion in one pass. This also works on a direct seek. Ordinary HEVC requires no additional packet reads and produces no companion. The standard index remains compatible with the same Akarin L-SMASH-Works index version.
 
 ## Reproducible Akarin Windows x64 builds
 
