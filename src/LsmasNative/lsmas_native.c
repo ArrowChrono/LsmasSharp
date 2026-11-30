@@ -865,11 +865,12 @@ static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp, ui
     return 0;
 }
 
-static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt )
+static int update_info( lsmas_handle_t *h, int requested_repeat_mode, const lwlibav_option_t *opt )
 {
     int64_t fps_num = 25;
     int64_t fps_den = 1;
-    lwlibav_video_setup_timestamp_info( &h->lwh, h->vdhp, h->vohp, &fps_num, &fps_den, opt->repeat );
+    const int repeat_mode = LSMAS_LSW_VARIANT_HOE ? requested_repeat_mode : opt->apply_repeat_flag;
+    lwlibav_video_setup_timestamp_info( &h->lwh, h->vdhp, h->vohp, &fps_num, &fps_den, repeat_mode );
     h->info.width      = h->vohp->output_width;
     h->info.height     = h->vohp->output_height;
 
@@ -1421,10 +1422,10 @@ static void apply_ff_loglevel( int32_t ff_loglevel )
         av_log_set_level( AV_LOG_TRACE );
 }
 
-static int64_t calc_cfr_delta_pts( AVRational time_base, int64_t fps_num, int64_t fps_den )
+static int64_t calc_cfr_offset_pts( AVRational time_base, int64_t fps_num, int64_t fps_den, uint32_t frame_index )
 {
-    if( time_base.num == 0 || time_base.den == 0 || fps_num <= 0 || fps_den <= 0 )
-        return 1;
+    if( time_base.num <= 0 || time_base.den <= 0 || fps_num <= 0 || fps_den <= 0 )
+        return frame_index;
 
     if( fps_num > INT_MAX )
         fps_num = INT_MAX;
@@ -1432,10 +1433,9 @@ static int64_t calc_cfr_delta_pts( AVRational time_base, int64_t fps_num, int64_
         fps_den = INT_MAX;
 
     AVRational frame_duration = { (int)fps_den, (int)fps_num }; /* seconds per frame */
-    int64_t delta = av_rescale_q_rnd( 1, frame_duration, time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX );
-    if( delta <= 0 )
-        return 1;
-    return delta;
+    /* Round the whole elapsed interval, not a single frame's duration.
+       A coarse time base may legitimately map adjacent frames to the same tick. */
+    return av_rescale_q_rnd( frame_index, frame_duration, time_base, AV_ROUND_NEAR_INF );
 }
 
 static int64_t get_video_output_pts( const lsmas_handle_t *h, uint32_t output_frame_number )
@@ -1450,16 +1450,14 @@ static int64_t get_video_output_pts( const lsmas_handle_t *h, uint32_t output_fr
     if( vohp->vfr2cfr )
     {
         int64_t base_ts = (vdhp->min_ts != AV_NOPTS_VALUE) ? vdhp->min_ts : 0;
-        int64_t delta = calc_cfr_delta_pts( vdhp->time_base, (int64_t)vohp->cfr_num, (int64_t)vohp->cfr_den );
-        return base_ts + (int64_t)(output_frame_number - 1) * delta;
+        return base_ts + calc_cfr_offset_pts( vdhp->time_base, (int64_t)vohp->cfr_num, (int64_t)vohp->cfr_den, output_frame_number - 1 );
     }
 
     if( h->has_repeat_duplicates )
     {
         int64_t base_ts = (vdhp->min_ts != AV_NOPTS_VALUE) ? vdhp->min_ts
                       : (vdhp->frame_count >= 1 ? vdhp->frame_list[1].pts : 0);
-        int64_t delta = calc_cfr_delta_pts( vdhp->time_base, (int64_t)h->info.fps_num, (int64_t)h->info.fps_den );
-        return base_ts + (int64_t)(output_frame_number - 1) * delta;
+        return base_ts + calc_cfr_offset_pts( vdhp->time_base, (int64_t)h->info.fps_num, (int64_t)h->info.fps_den, output_frame_number - 1 );
     }
 
     if( vohp->repeat_control && vohp->frame_order_list )
@@ -1914,17 +1912,25 @@ static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, 
     return rc;
 }
 
-static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, int cfr_requested )
+static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, const lwlibav_option_t *opt )
 {
     const lwlibav_video_output_handler_t *vohp = h->vohp;
     if( requested_mode != 1 || !vohp->repeat_requested )
         return 0;
+#if !LSMAS_LSW_VARIANT_HOE
+    /* Akarin clears apply_repeat_flag during indexing when forced FPS takes precedence. */
+    return vohp->frame_count == 0 || (opt->apply_repeat_flag == 1 && !vohp->repeat_control);
+#else
+    /* A raw demuxer can synthesize timestamps for CFR conversion even when
+       the input has no timeline. Strict repeat then requires an actual repeat order. */
+    if( h->lwh.raw_demuxer && !vohp->repeat_control )
+        return 1;
     if( vohp->repeat_control || vohp->vfr2cfr )
         return vohp->frame_count == 0;
 
     /* A single timestamped picture has no interval to convert. Keep its source PTS. */
-    return !(cfr_requested && h->vdhp->frame_count == 1 && !h->lwh.raw_demuxer
-          && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+    return !(opt->vfr2cfr.active && h->vdhp->frame_count == 1 && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+#endif
 }
 
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
@@ -2058,7 +2064,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, &opt ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );
@@ -2138,7 +2144,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     lwlibav_video_force_seek( h->vdhp );
     TRACE( "lsmasnative: video_force_seek ok" );
     TRACE( "lsmasnative: update_info start" );
-    update_info( h, &opt_in );
+    update_info( h, requested_repeat_mode, &opt );
     TRACE( "lsmasnative: update_info ok" );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
@@ -2343,7 +2349,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         return NULL;
     }
 
-    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
+    if( strict_repeat_failed( h, requested_repeat_mode, &opt ) )
     {
         set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
         lsmas_video_close( h );
@@ -2432,7 +2438,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     }
 
     lwlibav_video_force_seek( h->vdhp );
-    update_info( h, &vopt_in );
+    update_info( h, requested_repeat_mode, &opt );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
 
