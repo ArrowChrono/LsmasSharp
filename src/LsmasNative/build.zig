@@ -105,7 +105,8 @@ pub fn build(b: *std.Build) void {
     var sources = std.ArrayList([]const u8).empty;
     defer sources.deinit(b.allocator);
 
-    lib.root_module.addCSourceFile(.{ .file = b.path("lsmas_native.c"), .flags = &.{ "-DXXH_INLINE_ALL", "-Wno-deprecated-declarations" } });
+    const c_flags: []const []const u8 = &.{ "-DXXH_INLINE_ALL", "-Wno-deprecated-declarations" };
+    lib.root_module.addCSourceFile(.{ .file = b.path("lsmas_native.c"), .flags = c_flags });
 
     const common_sources = [_][]const u8{
         "utils.c",
@@ -133,6 +134,18 @@ pub fn build(b: *std.Build) void {
     }
 
     if (is_legacy_lsw) {
+        const dovi_prefix = b.option([]const u8, "libdovi_prefix", "Static libdovi prefix for the Akarin RPU parser") orelse
+            @panic("Akarin builds require -Dlibdovi_prefix (see scripts/build_akarin_native.py)");
+        const dovi: std.Build.LazyPath = .{ .cwd_relative = dovi_prefix };
+        lib.root_module.addIncludePath(dovi.path(b, "include"));
+        lib.root_module.addObjectFile(dovi.path(b, "lib/libdovi.a"));
+        lib.root_module.addCSourceFiles(.{ .files = &.{ "lsmas_dovi_cache.c", "lsmas_dovi_rpu.c" }, .flags = c_flags });
+        if (target.result.os.tag == .windows) {
+            // The Rust staticlib uses GNU unwinding and the Windows libraries in dovi.pc.
+            inline for (.{ "unwind", "kernel32", "ntdll", "userenv", "dbghelp" }) |name| {
+                lib.root_module.linkSystemLibrary(name, .{});
+            }
+        }
         // Legacy common/ ships xxhash.{c,h} and xxh3.h.
         sources.append(b.allocator, "common/xxhash.c") catch @panic("OOM");
     } else if (is_hoe_lsw) {
@@ -162,7 +175,7 @@ pub fn build(b: *std.Build) void {
         @panic("Unknown L-SMASH-Works common/ variant.");
     }
 
-    lib.root_module.addCSourceFiles(.{ .root = lsw_root, .files = sources.items, .flags = &.{ "-DXXH_INLINE_ALL", "-Wno-deprecated-declarations" } });
+    lib.root_module.addCSourceFiles(.{ .root = lsw_root, .files = sources.items, .flags = c_flags });
 
     const prefer_static_ffmpeg = b.option(bool, "ffmpeg_static", "Prefer linking FFmpeg libraries statically into lsmasnative.dll") orelse true;
     if (prefer_static_ffmpeg) {

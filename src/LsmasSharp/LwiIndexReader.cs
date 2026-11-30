@@ -5,6 +5,7 @@ namespace LsmasSharp;
 
 public static class LwiIndexReader
 {
+    /// <summary>Reads the two format versions from the first two lines of an L-SMASH Works index.</summary>
     public static bool TryReadHeader(string lwiPath, out LwiIndexHeader header)
     {
         header = default;
@@ -33,15 +34,13 @@ public static class LwiIndexReader
     private static bool TryParseLwindexVersion(string line, out uint version)
     {
         version = default;
-        // Example:
-        // <LsmasSharpHWorksIndexVersion=1.2.3.4>
-        const string prefix = "<LsmasSharpHWorksIndexVersion=";
+        const string prefix = "<LSMASHWorksIndexVersion=";
         const string suffix = ">";
         if (!line.StartsWith(prefix, StringComparison.Ordinal) || !line.EndsWith(suffix, StringComparison.Ordinal))
             return false;
 
         var inner = line[prefix.Length..^suffix.Length];
-        var parts = inner.Split('.', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var parts = inner.Split('.');
         if (parts.Length != 4)
             return false;
 

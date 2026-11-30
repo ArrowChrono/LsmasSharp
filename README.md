@@ -73,6 +73,26 @@ continuous decode, notably AAC perceptual noise substitution. This contract
 preserves valid sample ranges and reports real failures; it does not promise
 bit-identical synthesis across arbitrary decoder seeks.
 
+## Dolby Vision preview with Akarin
+
+For HEVC sources with Dolby Vision metadata, Akarin decodes the base layer and exposes each picture's resolved mapping and display metadata through `lsmas_video_frame_get_dovi_metadata`. Frame requests can arrive in any order. Profile 7 FEL reconstruction is outside this preview path.
+
+A fresh `.lwi` collects in-band RPUs during the regular HEVC packet scan, including the first RPU that appears midstream. With caching enabled, resolved metadata is stored in a separate `.lwi.dovi` companion. When an existing `.lwi` is reused, the container configuration or an RPU in a packet needed for decoding identifies Dolby Vision. The first frame request that needs the metadata can rebuild a missing or invalid companion in one pass. This also works on a direct seek. Ordinary HEVC requires no additional packet reads and produces no companion. The standard index remains compatible with the same Akarin L-SMASH-Works index version.
+
+## Reproducible Akarin Windows x64 builds
+
+Run `python scripts/build_akarin_native.py --release` on Windows or Ubuntu 24.04. Use the same
+pinned Zig version as HOE, Python 3.10+, Git and a tar with zstd support. Current Windows and
+GitHub's Ubuntu runner include a compatible tar. On Windows the FFmpeg build uses Ubuntu in WSL.
+The Windows entry `scripts/build_win64.ps1 -Variant AkarinVS` also builds the managed solution.
+
+The build uses Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`. It applies the index
+observer patch in a private source tree and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
+before linking its static archive. Local dependencies live under `build-deps/`. Use
+`--skip-ffmpeg --ffmpeg-prefix PATH` to reuse a built Akarin prefix, or `--lsmas-works-dir PATH`
+to read the pinned commit from an existing Git tree. The default output directory,
+`artifacts/native/win-x64/`, contains the DLL, PDB, libdovi license and build manifest.
+
 ## Native audio regression tests
 
 After building the native DLL, run the following from the repository root with

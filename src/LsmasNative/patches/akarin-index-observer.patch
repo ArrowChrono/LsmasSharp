@@ -1,0 +1,168 @@
+diff --git a/common/lwindex.c b/common/lwindex.c
+index f9add46..7d17c19 100644
+--- a/common/lwindex.c
++++ b/common/lwindex.c
+@@ -2021,7 +2021,7 @@ static uint64_t xxhash_file( const char *file_path, int64_t file_size )
+     return hash;
+ }
+ 
+-static char *create_lwi_path
++char *lwlibav_default_index_path
+ (
+     lwlibav_option_t *opt
+ )
+@@ -2137,7 +2137,7 @@ static int create_index
+         index = !opt->no_create_index ? lw_fopen( opt->index_file_path, "wb" ) : NULL;
+     else if ( !opt->no_create_index )
+     {
+-        char *index_path = create_lwi_path( opt );
++        char *index_path = lwlibav_default_index_path( opt );
+         index = lw_fopen( index_path, "wb" );
+         if ( !index )
+             fprintf(stderr, "lsmas: unable to create index file %s\n", index_path);
+@@ -2174,7 +2174,10 @@ static int create_index
+         stat( lwhp->file_path, &file_stat );
+ #endif
+         fprintf( index, "<FileSize=%" PRId64 ">\n", file_stat.st_size );
+-        fprintf( index, "<FileHash=0x%016" PRIx64 ">\n", xxhash_file( lwhp->file_path, file_stat.st_size ) );
++        opt->source_size = file_stat.st_size;
++        opt->source_mtime = file_stat.st_mtime;
++        opt->source_hash = xxhash_file( lwhp->file_path, file_stat.st_size );
++        fprintf( index, "<FileHash=0x%016" PRIx64 ">\n", opt->source_hash );
+         fprintf( index, "<LibavReaderIndex=0x%08x,%d,%s>\n", lwhp->format_flags, lwhp->raw_demuxer, lwhp->format_name );
+         video_index_pos = ftell( index );
+         fprintf( index, "<ActiveVideoStreamIndex>%+011d</ActiveVideoStreamIndex>\n", -1 );
+@@ -2183,6 +2186,7 @@ static int create_index
+     }
+     AVPacket pkt = { 0 };
+     int       pix_fmt_investigated  = 0;
++    int       observe_video_packets = 0;
+     int       video_resolution      = 0;
+     int       is_attached_pic       = 0;
+     uint32_t  video_sample_count    = 0;
+@@ -2300,6 +2304,12 @@ static int create_index
+              || (opt->force_video && vdhp->stream_index == -1 && pkt.stream_index == opt->force_video_index) )
+             {
+                 /* Update active video stream. */
++                observe_video_packets = opt->select_video ? opt->select_video( opt->video_observer, stream ) : 0;
++                if( observe_video_packets < 0 )
++                {
++                    av_packet_unref( &pkt );
++                    goto fail_index;
++                }
+                 if( index )
+                 {
+                     int32_t current_pos = ftell( index );
+@@ -2371,6 +2381,11 @@ static int create_index
+             /* Set video frame info if this stream is active. */
+             if( pkt.stream_index == vdhp->stream_index )
+             {
++                if( observe_video_packets && opt->observe_packet( opt->video_observer, &pkt ) < 0 )
++                {
++                    av_packet_unref( &pkt );
++                    goto fail_index;
++                }
+                 ++video_sample_count;
+                 video_frame_info_t *info = &video_info[video_sample_count];
+                 memset( info, 0, sizeof(video_frame_info_t) );
+@@ -2922,6 +2937,9 @@ static int parse_index
+     if( fscanf( index, "<FileHash=0x%" SCNx64 ">\n", &file_hash ) != 1
+      || file_hash != xxhash_file( lwhp->file_path, file_stat.st_size ) )
+         return -1;
++    opt->source_size = file_size;
++    opt->source_mtime = file_stat.st_mtime;
++    opt->source_hash = file_hash;
+     if( fscanf( index, "<LibavReaderIndex=0x%x,%d,%[^>]>\n",
+                 (unsigned int *)&lwhp->format_flags, &lwhp->raw_demuxer, format_name ) != 3 )
+         return -1;
+@@ -3457,7 +3475,7 @@ int lwlibav_construct_index
+         index = lw_fopen( opt->index_file_path, (opt->force_video || opt->force_audio) ? "r+b" : "rb" );
+     else
+     {
+-        char *index_file_path = create_lwi_path ( opt );
++        char *index_file_path = lwlibav_default_index_path( opt );
+         if( !index_file_path )
+             return -1;
+         index = lw_fopen( index_file_path, (opt->force_video || opt->force_audio) ? "r+b" : "rb" );
+diff --git a/common/lwindex.h b/common/lwindex.h
+index cedfb6c..97c54ec 100644
+--- a/common/lwindex.h
++++ b/common/lwindex.h
+@@ -40,6 +40,12 @@ typedef struct
+         uint32_t fps_num;
+         uint32_t fps_den;
+     } vfr2cfr;
++    /* Optional consumer of the selected video track during a fresh packet scan. */
++    void *video_observer;
++    int (*select_video)(void *, const AVStream *);
++    int (*observe_packet)(void *, const AVPacket *);
++    int64_t source_size, source_mtime;
++    uint64_t source_hash;
+ } lwlibav_option_t;
+ 
+ #ifdef __cplusplus
+@@ -47,6 +53,8 @@ extern "C"
+ {
+ #endif  /* __cplusplus */
+ 
++char *lwlibav_default_index_path( lwlibav_option_t *opt );
++
+ int lwlibav_construct_index
+ (
+     lwlibav_file_handler_t         *lwhp,
+diff --git a/common/lwlibav_video.c b/common/lwlibav_video.c
+index cca6f7e..dc88351 100644
+--- a/common/lwlibav_video.c
++++ b/common/lwlibav_video.c
+@@ -379,17 +379,19 @@ void lwlibav_video_set_initial_input_format
+     vdhp->ctx->colorspace = vdhp->initial_colorspace;
+ }
+ 
+-/* Set the indentifier in output order to identify output picture.
++/* Inspect the original packet before replacing timestamps with the output picture identifier.
+  * Currently, we do not use timestamps directly provided by the libavformat for seeking and use
+  * both DTSs and PTSs for picture number correction at the input to the decoder, so use both DTS
+  * as identifiers at the output. */
+-static inline void set_output_order_id
++static inline void prepare_video_packet
+ (
+     lwlibav_video_decode_handler_t *vdhp,
+     AVPacket                       *pkt,
+     uint32_t                        coded_picture_number
+ )
+ {
++    if( vdhp->probe_packet && vdhp->probe_packet( vdhp->packet_observer, vdhp->ctx, pkt ) )
++        vdhp->probe_packet = NULL;
+     if( vdhp->order_converter && coded_picture_number <= vdhp->frame_count )
+     {
+         /* Picture reorderings are present. */
+@@ -524,7 +526,7 @@ static int decode_video_picture
+     /* Decode a frame in a packet. */
+     AVFrame *mov_frame = vdhp->movable_frame_buffer;
+     av_frame_unref( mov_frame );
+-    set_output_order_id( vdhp, pkt, picture_number );
++    prepare_video_packet( vdhp, pkt, picture_number );
+     ret = decode_video_packet( vdhp->ctx, mov_frame, got_picture, pkt );
+     vdhp->last_fed_picture_number = picture_number;
+     /* We can't get the requested frame by feeding a picture if that picture is field coded.
+@@ -1450,7 +1452,7 @@ int lwlibav_video_find_first_valid_frame
+     {
+         lwlibav_get_av_frame( vdhp->format, vdhp->stream_index, i, pkt );
+         av_frame_unref( vdhp->frame_buffer );
+-        set_output_order_id( vdhp, pkt, i );
++        prepare_video_packet( vdhp, pkt, i );
+         int got_picture;
+         int ret = decode_video_packet( vdhp->ctx, vdhp->frame_buffer, &got_picture, pkt );
+         /* Handle decoder delay derived from PAFF field coded pictures. */
+diff --git a/common/lwlibav_video_internal.h b/common/lwlibav_video_internal.h
+index 9163693..4a6d4ea 100644
+--- a/common/lwlibav_video_internal.h
++++ b/common/lwlibav_video_internal.h
+@@ -100,4 +100,7 @@ struct lwlibav_video_decode_handler_tag
+     uint32_t            last_ts_frame_number;
+     AVRational          actual_time_base;
+     int                 strict_cfr;
++    /* Optional in-band probe, retired once a decode packet identifies the stream. */
++    void               *packet_observer;
++    int               (*probe_packet)( void *, const AVCodecContext *, const AVPacket * );
+ };

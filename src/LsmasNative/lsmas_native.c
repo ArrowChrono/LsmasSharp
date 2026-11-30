@@ -46,6 +46,9 @@
 #include "lwlibav_audio.h"
 #include "lwlibav_audio_internal.h"
 #include "lwindex.h"
+#if !LSMAS_LSW_VARIANT_HOE
+#include "lsmas_dovi_cache.h"
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -166,6 +169,12 @@ struct lsmas_handle_t
     char preferred_audio_decoder_names_buf[PREFERRED_DECODER_NAMES_BUFSIZE];
     const char **preferred_audio_decoder_names;
     lsmas_video_info_t info;
+#if !LSMAS_LSW_VARIANT_HOE
+    lsmas_dovi_track dovi;
+    int has_stream_display_matrix;
+    int32_t stream_display_matrix[9];
+#endif
+    int has_repeat_duplicates;
     lsmas_audio_info_t audio_info;
     int audio_info_valid;
     int audio_sync_to_video;
@@ -179,6 +188,9 @@ struct lsmas_handle_t
 struct lsmas_video_frame_t
 {
     AVFrame *frame;
+#if !LSMAS_LSW_VARIANT_HOE
+    lsmas_dovi_metadata_t *dovi;
+#endif
 };
 
 static int trace_enabled( void )
@@ -837,6 +849,22 @@ oom:
     return NULL;
 }
 
+static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp, uint32_t output_count )
+{
+    if( !vohp->repeat_control || !vohp->frame_order_list )
+        return 0;
+
+    const uint32_t count = MIN( vohp->frame_order_count, output_count );
+    for( uint32_t i = 1; i < count; i++ )
+    {
+        const lw_video_frame_order_t *a = &vohp->frame_order_list[i];
+        const lw_video_frame_order_t *b = &vohp->frame_order_list[i + 1];
+        if( a->top == b->top && a->bottom == b->bottom )
+            return 1;
+    }
+    return 0;
+}
+
 static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt )
 {
     int64_t fps_num = 25;
@@ -891,6 +919,7 @@ static int update_info( lsmas_handle_t *h, const lsmas_video_open_options_t *opt
             TRACE( "clamp_tail: clamp to %u frames", (unsigned)num_frames );
         }
     }
+    h->has_repeat_duplicates = !h->vohp->vfr2cfr && has_repeat_duplicates( h->vohp, num_frames );
     h->info.num_frames = (int32_t)num_frames;
     h->info.fps_num    = (int32_t)fps_num;
     h->info.fps_den    = (int32_t)fps_den;
@@ -1392,26 +1421,6 @@ static void apply_ff_loglevel( int32_t ff_loglevel )
         av_log_set_level( AV_LOG_TRACE );
 }
 
-static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp )
-{
-    if( !vohp || !vohp->repeat_control || !vohp->frame_order_list || vohp->frame_count < 2 )
-        return 0;
-
-    uint32_t limit = vohp->frame_count;
-    if( limit > 256 )
-        limit = 256;
-
-    for( uint32_t i = 2; i <= limit; i++ )
-    {
-        const lw_video_frame_order_t *a = &vohp->frame_order_list[i - 1];
-        const lw_video_frame_order_t *b = &vohp->frame_order_list[i];
-        if( a->top == b->top && a->bottom == b->bottom )
-            return 1;
-    }
-
-    return 0;
-}
-
 static int64_t calc_cfr_offset_pts( AVRational time_base, int64_t fps_num, int64_t fps_den, uint32_t frame_index )
 {
     if( time_base.num <= 0 || time_base.den <= 0 || fps_num <= 0 || fps_den <= 0 )
@@ -1443,9 +1452,8 @@ static int64_t get_video_output_pts( const lsmas_handle_t *h, uint32_t output_fr
         return base_ts + calc_cfr_offset_pts( vdhp->time_base, (int64_t)vohp->cfr_num, (int64_t)vohp->cfr_den, output_frame_number - 1 );
     }
 
-    if( vohp->repeat_control && has_repeat_duplicates( vohp ) )
+    if( h->has_repeat_duplicates )
     {
-        /* Repeat control duplicates pictures/fields; output timeline is effectively CFR. */
         int64_t base_ts = (vdhp->min_ts != AV_NOPTS_VALUE) ? vdhp->min_ts
                       : (vdhp->frame_count >= 1 ? vdhp->frame_list[1].pts : 0);
         return base_ts + calc_cfr_offset_pts( vdhp->time_base, (int64_t)h->info.fps_num, (int64_t)h->info.fps_den, output_frame_number - 1 );
@@ -1856,6 +1864,66 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     return 0;
 }
 
+#if !LSMAS_LSW_VARIANT_HOE
+int lsmas_dovi_open_input( AVFormatContext **format, const char *path, lw_log_handler_t *log )
+{
+    /* The legacy libavcodec probe shares the same codec-open lock as LWI creation. */
+    open_lock_enter();
+    int rc = lavf_open_file( format, path, log );
+    open_lock_leave();
+    return rc < 0 ? AVERROR_INVALIDDATA : 0;
+}
+#endif
+
+static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, char **error_message )
+{
+#if LSMAS_LSW_VARIANT_HOE
+    (void)opt;
+#else
+    int setup = lsmas_dovi_setup( &h->dovi, h->vdhp, opt );
+    if( setup < 0 )
+    {
+        set_av_error_message( error_message, setup, "Could not initialize Dolby Vision frame metadata" );
+        return -1;
+    }
+#endif
+    int rc = lwlibav_video_find_first_valid_frame( h->vdhp );
+    if( rc < 0 )
+    {
+        set_error_message( error_message, h->last_error ? h->last_error : "Failed to find the first valid video frame." );
+        return -1;
+    }
+#if !LSMAS_LSW_VARIANT_HOE
+    /* FFmpeg 4.4 keeps the MOV display transform on the stream. Cache it for
+       native frames whose decoder does not supply a picture-specific matrix. */
+    const AVStream *stream = h->vdhp->format->streams[h->vdhp->stream_index];
+    int matrix_size = 0;
+    const uint8_t *matrix = av_stream_get_side_data( stream, AV_PKT_DATA_DISPLAYMATRIX, &matrix_size );
+    if( matrix && matrix_size >= (int)sizeof(h->stream_display_matrix) )
+    {
+        memcpy( h->stream_display_matrix, matrix, sizeof(h->stream_display_matrix) );
+        h->has_stream_display_matrix = 1;
+    }
+    rc = lsmas_dovi_prepare( &h->dovi, h->vdhp, h->lwh.file_path, g_tls_progress_cb, g_tls_progress_userdata );
+    if( rc < 0 )
+        set_av_error_message( error_message, rc, "Could not prepare Dolby Vision frame metadata" );
+#endif
+    return rc;
+}
+
+static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, int cfr_requested )
+{
+    const lwlibav_video_output_handler_t *vohp = h->vohp;
+    if( requested_mode != 1 || !vohp->repeat_requested )
+        return 0;
+    if( vohp->repeat_control || vohp->vfr2cfr )
+        return vohp->frame_count == 0;
+
+    /* A single timestamped picture has no interval to convert. Keep its source PTS. */
+    return !(cfr_requested && h->vdhp->frame_count == 1 && !h->lwh.raw_demuxer
+          && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+}
+
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     const char *file_path_utf8,
     const lsmas_video_open_options_t *options,
@@ -1948,11 +2016,18 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     opt.av_sync           = 0;
     opt.no_create_index   = !opt_in.cache_index;
     opt.index_file_path   = opt_in.cachefile;
+#if !LSMAS_LSW_VARIANT_HOE
+    opt.video_observer = &h->dovi;
+    opt.select_video = lsmas_dovi_select;
+    opt.observe_packet = lsmas_dovi_collect;
+#endif
     opt.force_video       = (opt_in.stream_index >= 0);
     opt.force_video_index = (opt_in.stream_index >= 0) ? opt_in.stream_index : -1;
     opt.force_audio       = 0;
     opt.force_audio_index = -2;
-    opt.apply_repeat_flag = opt_in.repeat ? 1 : 0;
+    /* Preserve mode 2 (best effort); keep legacy nonzero values strict. */
+    const int requested_repeat_mode = opt_in.repeat == 2 ? 2 : (opt_in.repeat ? 1 : 0);
+    opt.apply_repeat_flag = requested_repeat_mode;
     opt.field_dominance   = (int)CLIP_VALUE( opt_in.dominance, 0, 2 );
     opt.vfr2cfr.active    = (opt_in.fpsnum > 0 && opt_in.fpsden > 0) ? 1 : 0;
     opt.vfr2cfr.fps_num   = (uint32_t)opt_in.fpsnum;
@@ -1980,16 +2055,11 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
         return NULL;
     }
 
-    /* Eliminate silent failure: if repeat=1, then fail if repeat is requested but not applied.
-       This matches VapourSynth/LWLibavSource behavior. */
-    if( opt.apply_repeat_flag == 1 )
+    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
     {
-        if( h->vohp->repeat_requested && !h->vohp->repeat_control )
-        {
-            set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
-            lsmas_video_close( h );
-            return NULL;
-        }
+        set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
+        lsmas_video_close( h );
+        return NULL;
     }
 
     lwlibav_video_set_log_handler( h->vdhp, &lh );
@@ -2054,9 +2124,8 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     TRACE( "lsmasnative: set_get_buffer_func ok" );
 
     TRACE( "lsmasnative: find_first_valid_frame start" );
-    if( lwlibav_video_find_first_valid_frame( h->vdhp ) < 0 )
+    if( prepare_first_video_frame( h, &opt, error_message ) < 0 )
     {
-        set_error_message( error_message, h->last_error ? h->last_error : "Failed to find the first valid video frame." );
         lsmas_video_close( h );
         return NULL;
     }
@@ -2214,11 +2283,18 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     opt.av_sync           = aopt_in.av_sync ? 1 : 0;
     opt.no_create_index   = !vopt_in.cache_index;
     opt.index_file_path   = vopt_in.cachefile;
+#if !LSMAS_LSW_VARIANT_HOE
+    opt.video_observer = &h->dovi;
+    opt.select_video = lsmas_dovi_select;
+    opt.observe_packet = lsmas_dovi_collect;
+#endif
     opt.force_video       = (vopt_in.stream_index >= 0);
     opt.force_video_index = (vopt_in.stream_index >= 0) ? vopt_in.stream_index : -1;
     opt.force_audio       = (aopt_in.stream_index >= 0);
     opt.force_audio_index = (aopt_in.stream_index >= 0) ? aopt_in.stream_index : -1;
-    opt.apply_repeat_flag = vopt_in.repeat ? 1 : 0;
+    /* Preserve mode 2 (best effort); keep legacy nonzero values strict. */
+    const int requested_repeat_mode = vopt_in.repeat == 2 ? 2 : (vopt_in.repeat ? 1 : 0);
+    opt.apply_repeat_flag = requested_repeat_mode;
     opt.field_dominance   = (int)CLIP_VALUE( vopt_in.dominance, 0, 2 );
     opt.vfr2cfr.active    = (vopt_in.fpsnum > 0 && vopt_in.fpsden > 0) ? 1 : 0;
     opt.vfr2cfr.fps_num   = (uint32_t)vopt_in.fpsnum;
@@ -2264,14 +2340,11 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         return NULL;
     }
 
-    if( opt.apply_repeat_flag == 1 )
+    if( strict_repeat_failed( h, requested_repeat_mode, opt.vfr2cfr.active ) )
     {
-        if( h->vohp->repeat_requested && !h->vohp->repeat_control )
-        {
-            set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
-            lsmas_video_close( h );
-            return NULL;
-        }
+        set_error_message( error_message, "repeat requested by input video, but unable to obey (try repeat=0 to get a VFR clip)." );
+        lsmas_video_close( h );
+        return NULL;
     }
 
     /* Video provider init */
@@ -2349,9 +2422,8 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
 
     lwlibav_video_set_get_buffer_func( h->vdhp );
 
-    if( lwlibav_video_find_first_valid_frame( h->vdhp ) < 0 )
+    if( prepare_first_video_frame( h, &opt, error_message ) < 0 )
     {
-        set_error_message( error_message, h->last_error ? h->last_error : "Failed to find the first valid video frame." );
         lsmas_video_close( h );
         return NULL;
     }
@@ -2727,6 +2799,9 @@ LSMAS_NATIVE_API void lsmas_video_close( lsmas_handle_t *handle )
     if( !handle )
         return;
 
+#if !LSMAS_LSW_VARIANT_HOE
+    lsmas_dovi_close( &handle->dovi );
+#endif
     if( handle->preferred_decoder_names )
         lw_free( handle->preferred_decoder_names );
     handle->preferred_decoder_names = NULL;
@@ -3868,6 +3943,37 @@ LSMAS_NATIVE_API int lsmas_video_acquire_avframe(
         return -1;
     }
 
+#if !LSMAS_LSW_VARIANT_HOE
+    if( handle->has_stream_display_matrix && !av_frame_get_side_data( h->frame, AV_FRAME_DATA_DISPLAYMATRIX ) )
+    {
+        AVFrameSideData *matrix = av_frame_new_side_data( h->frame, AV_FRAME_DATA_DISPLAYMATRIX, sizeof(handle->stream_display_matrix) );
+        if( !matrix )
+        {
+            set_av_error_message( error_message, AVERROR(ENOMEM), "Could not copy the stream display matrix" );
+            lsmas_video_release_frame( h );
+            return -1;
+        }
+        memcpy( matrix->data, handle->stream_display_matrix, sizeof(handle->stream_display_matrix) );
+    }
+    if( handle->dovi.detected )
+    {
+        int rc = lsmas_dovi_prepare( &handle->dovi, handle->vdhp, handle->lwh.file_path, NULL, NULL );
+        /* The decoder already chose a source picture for VFR-to-CFR and repeat. */
+        uint32_t picture = handle->vohp->vfr2cfr ? handle->vdhp->last_ts_frame_number : frame_number;
+        if( handle->vohp->repeat_control )
+            picture = handle->vohp->frame_order_list[picture].top;
+        if( picture < handle->vdhp->first_valid_frame_number )
+            picture = handle->vdhp->first_valid_frame_number;
+        if( rc >= 0 )
+            rc = lsmas_dovi_copy_frame( handle->dovi.index, picture, &h->dovi );
+        if( rc < 0 )
+        {
+            set_av_error_message( error_message, rc, "Could not get Dolby Vision frame metadata" );
+            lsmas_video_release_frame( h );
+            return -1;
+        }
+    }
+#endif
     *out_frame = h;
     return 0;
 }
@@ -3897,6 +4003,9 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_props(
     }
 
     fill_frame_props_from_avframe( frame->frame, out_props );
+#if !LSMAS_LSW_VARIANT_HOE
+    out_props->has_dovi_metadata = frame->dovi != NULL;
+#endif
     return 0;
 }
 
@@ -3996,6 +4105,12 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_side_data(
         return -1;
     }
 
+#if !LSMAS_LSW_VARIANT_HOE
+    /* Akarin exposes the normalized projection through the typed getter. Its
+       AVFrame contains neither FFmpeg's newer metadata layout nor raw RPU bytes. */
+    if( type == LSMAS_FRAME_SIDE_DATA_DOVI_METADATA || type == LSMAS_FRAME_SIDE_DATA_DOVI_RPU )
+        return 0;
+#endif
     enum AVFrameSideDataType av_type;
     if( !side_data_type_to_avframe_type( type, &av_type ) )
     {
@@ -4035,8 +4150,10 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_dovi_metadata(
     }
 
 #if !LSMAS_LSW_VARIANT_HOE
-    (void)frame;
-    return 1;
+    if( !frame->dovi )
+        return 1;
+    *out_metadata = *frame->dovi;
+    return 0;
 #else
     AVFrameSideData *sd = av_frame_get_side_data( frame->frame, AV_FRAME_DATA_DOVI_METADATA );
     if( !sd || !sd->data )
@@ -4104,6 +4221,9 @@ LSMAS_NATIVE_API void lsmas_video_release_frame( lsmas_video_frame_t *frame )
         return;
     if( frame->frame )
         av_frame_free( &frame->frame );
+#if !LSMAS_LSW_VARIANT_HOE
+    av_free( frame->dovi );
+#endif
     free( frame );
 }
 
