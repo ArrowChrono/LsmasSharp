@@ -1916,12 +1916,15 @@ static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, in
     const lwlibav_video_output_handler_t *vohp = h->vohp;
     if( requested_mode != 1 || !vohp->repeat_requested )
         return 0;
+    /* A raw demuxer can synthesize timestamps for CFR conversion even when
+       the input has no timeline. Strict repeat then requires an actual repeat order. */
+    if( h->lwh.raw_demuxer && !vohp->repeat_control )
+        return 1;
     if( vohp->repeat_control || vohp->vfr2cfr )
         return vohp->frame_count == 0;
 
     /* A single timestamped picture has no interval to convert. Keep its source PTS. */
-    return !(cfr_requested && h->vdhp->frame_count == 1 && !h->lwh.raw_demuxer
-          && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
+    return !(cfr_requested && h->vdhp->frame_count == 1 && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
 }
 
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
