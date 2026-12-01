@@ -366,6 +366,29 @@ class NativeAudioReadTests(unittest.TestCase):
                     if cached:
                         self.assertEqual(before, index.stat().st_mtime_ns)
 
+    def test_mpegts_mp2_early_byte_seek_matches_continuous_decode(self):
+        # One MP2 frame per TS packet. The first PES has unspecified length, so
+        # reading it buffers the second packet (byte 752). Seeking to byte 940
+        # from there returns that buffered packet first. Its DTS is 564 ticks,
+        # which also happens to be the byte offset of the first packet.
+        media = pathlib.Path(__file__).with_name("fixtures") / "mp2-early-seek.ts"
+        frame = 1152
+        with self.opened(media, av_sync=0) as (handle, info):
+            self.assertEqual(12 * frame, info.total_samples)
+            reference = self.checked_samples(handle, 0, info.total_samples)
+
+        # Frame 4 makes Akarin seek to packet 3 with one frame of preroll.
+        # H-O indexes this stream as MP3 and needs six, so frame 9 does the same.
+        for target in (3 * frame + 53, 8 * frame + 53):
+            with self.opened(media, av_sync=0) as (handle, _):
+                for start, count in [(0, frame), (target, frame), (target + frame, 177),
+                                     (frame, frame), (len(reference) - frame, frame), (target, frame)]:
+                    with self.subTest(target=target, start=start, count=count):
+                        actual = self.checked_samples(handle, start, count)
+                        expected = reference[start:start + count]
+                        # Resetting fixed-point MP2 synthesis can change the last S16 bit.
+                        self.assertLessEqual(max(abs(a - b) for a, b in zip(actual, expected)), 1)
+
     def test_fresh_aac_and_opus_middle_and_near_eof_reads_recover_to_head(self):
         for codec, extension, native_rate in [("aac", "m4a", 44100), ("libopus", "opus", 48000)]:
             media = self.generated_codec_media(codec, extension, "1.013")

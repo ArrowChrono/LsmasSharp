@@ -193,6 +193,15 @@
      return rap_number;
  }
  
+@@ -269,7 +310,7 @@
+         if (i > goal)
+             return 0;
+     } else {
+-        while ((pkt->dts != info[--i].file_offset) && i)
++        while ((pkt->pos != info[--i].file_offset) && i)
+             ;
+         if (i == 0)
+             return 0;
 @@ -372,6 +413,7 @@
              }
              match = 1;
