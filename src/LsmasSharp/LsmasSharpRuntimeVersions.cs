@@ -6,10 +6,12 @@ namespace LsmasSharp;
 public static class LsmasSharpRuntimeVersions
 {
     public const int SupportedApiVersionMajor = 1;
-    public const int SupportedApiVersionMinor = 0;
+    public const int SupportedApiVersionMinor = 1;
     public const int SupportedApiVersionPatch = 0;
+
+    /// <summary>The newest native API exposed by this binding, packed as major, minor and patch.</summary>
     public const int SupportedApiVersion = (SupportedApiVersionMajor << 16) | (SupportedApiVersionMinor << 8) | SupportedApiVersionPatch;
-    public const string SupportedApiVersionString = "1.0.0";
+    public const string SupportedApiVersionString = "1.1.0";
 
     public static int GetNativeApiVersion() => LsmasSharpNativeMethods.lsmas_get_api_version();
 

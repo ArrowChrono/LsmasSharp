@@ -4,6 +4,18 @@ LsmasSharp is a .NET video/audio provider that ports the `LWLibavSource` and `LW
 
 The Windows x64 native build uses the Akarin forks of L-SMASH-Works and FFmpeg. The H-O backend, its build instructions and its submodule pins are archived on the `core/hoe` branch.
 
+## Video frame output
+
+Use `LsmasSharpFrameOutputFormat.Yuv420P8` with `GetFrameLayout`, `GetFrame` or `CopyFrame` to request contiguous 8-bit I420 in Y, U, V order. The frame width and height must be even. The Y stride defaults to the visible width. A custom Y stride must be even and at least that width. Each chroma plane has half the width, height and stride of the Y plane.
+
+`LsmasSharpRuntimeVersions.SupportedApiVersion` identifies the newest native API exposed by the binding. Native API 1.1.0 added `Yuv420P8`. Applications that load different 1.x builds can check `LsmasSharpRuntimeVersions.GetNativeApiVersion() >= 0x010100` before requesting it. On API 1.0, `Native`, `Gray8`, `Bgra`, `Rgba` and `Gray8Padded16` remain available. Requesting `Yuv420P8` on that version raises `InvalidOperationException` with the native unsupported-format error.
+
+Run the managed layout and pixel check against a native 1.1 build with the .NET 10 SDK.
+
+```shell
+dotnet run --file scripts/test_yuv420p8.cs -- artifacts/native/win-x64
+```
+
 ## Native audio read contract
 
 The Akarin build excludes declared codec priming and

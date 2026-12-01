@@ -29,13 +29,13 @@ if (args.Length == 0)
     Console.Error.WriteLine("  --fps <num>/<den>               Enable vfr2cfr; 0/1 disables (default: 0/1)");
     Console.Error.WriteLine("  --ff-loglevel <0..8>            Match VS mapping; 0=quiet, 4=warning, 7=debug");
     Console.Error.WriteLine("  --no-repeat                     Disable ApplyRepeat");
-    Console.Error.WriteLine("  --pixel-format <native|gray8|gray8padded16|bgra|rgba> Output format for --verify (default: bgra)");
+    Console.Error.WriteLine("  --pixel-format <native|gray8|gray8padded16|bgra|rgba|yuv420p8> Frame output format (default: bgra)");
     Console.Error.WriteLine("  --timecodes                     Print PTS/time_base for selected frames");
     Console.Error.WriteLine("  --check-timecodes               Validate PTS list (monotonic/VFR) and print summary");
     Console.Error.WriteLine("  --dump-timecodes-v2 <path>      Write '# timecode format v2' file (ms, normalized)");
     Console.Error.WriteLine("  --dump-frames <dir>             Dump raw frame bytes for selected frames (requires --parallel 1)");
     Console.Error.WriteLine("  --dump-frames-json <path>       Write dump manifest JSON (default: <dir>/frames.json)");
-    Console.Error.WriteLine("  --verify                        Compute sha256 of packed32 frame(s)");
+    Console.Error.WriteLine("  --verify                        Compute sha256 of the selected frame bytes");
     Console.Error.WriteLine("  --props                         Print SAR/color metadata (stream+frame)");
     Console.Error.WriteLine("  --frame-lists                   Print source I/P/B & keyframe lists summary");
     Console.Error.WriteLine("  --hdr                           Print HDR10/CLL/DV stream metadata if present");
@@ -413,7 +413,8 @@ var frameOutputFormat = pixelFormatNorm switch
     "gray8padded16" => LsmasSharpFrameOutputFormat.Gray8Padded16,
     "bgra" => LsmasSharpFrameOutputFormat.Bgra,
     "rgba" => LsmasSharpFrameOutputFormat.Rgba,
-    _ => throw new ArgumentException($"Unsupported --pixel-format: {pixelFormat} (expected: native|gray8|gray8padded16|bgra|rgba).")
+    "yuv420p8" => LsmasSharpFrameOutputFormat.Yuv420P8,
+    _ => throw new ArgumentException($"Unsupported --pixel-format: {pixelFormat} (expected: native|gray8|gray8padded16|bgra|rgba|yuv420p8).")
 };
 
 if ((dumpFramesDir is not null || dumpFramesJsonPath is not null) && parallel != 1)
@@ -1000,7 +1001,7 @@ if (!string.IsNullOrWhiteSpace(nativeDir))
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"native open failed: {ex.Message}");
+        Console.Error.WriteLine(ex.Message);
         return 1;
     }
 }
