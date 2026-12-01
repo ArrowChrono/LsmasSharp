@@ -6,7 +6,7 @@ The native build currently targets Windows x64 and links against the FFmpeg `lsm
 
 ## Native audio read contract
 
-Patched HOE builds exclude declared codec priming and
+The Akarin and HOE builds exclude declared codec priming and
 trailing padding, preserve A/V alignment after that trim, and include the actual
 samples emitted when the output resampler drains at EOF. Reads outside this
 timeline still return successful silence. A decoder that cannot produce the
@@ -23,14 +23,10 @@ Returning to the first AAC packet reinitializes a previously used decoder:
 AAC flush alone preserves window history that can change retained priming
 samples. Middle seeks and sequential reads retain their usual decoder path.
 
-The shared build entry applies both maintained patches to private source copies.
-HOE sources are prepared under the output's `hoe-source` directory; Zig only compiles
-and links them. A patch mismatch stops the build without editing the submodule.
-HOE and legacy builds both report API 1.1.0: it describes the exported interface,
-which these decoder fixes do not change. Identify the implementation and fixes
-through the native release/version, Git commit and build manifest. Older DLLs
-with the same API version can still contain the audio defects described above;
-legacy L-SMASH-Works builds do not include the HOE audio patches.
+Each build applies its FFmpeg and L-SMASH-Works patches to private source copies.
+Akarin also reads gapless metadata when opening an existing index. Its on-disk
+index continues to store coded frame lengths. Both backends expose API 1.1.0.
+Use the native release, Git revision and build manifest to identify the audio fixes.
 
 ## Reproducible HOE builds
 
@@ -86,9 +82,9 @@ pinned Zig version as HOE, Python 3.10+, Git and a tar with zstd support. Curren
 GitHub's Ubuntu runner include a compatible tar. On Windows the FFmpeg build uses Ubuntu in WSL.
 The Windows entry `scripts/build_win64.ps1 -Variant AkarinVS` also builds the managed solution.
 
-The build uses Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`. It applies the index
-observer patch in a private source tree and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
-before linking its static archive. Local dependencies live under `build-deps/`. Use
+The build pins Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`, applies the index
+observer and audio patches, and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
+before static linking. Local dependencies live under `build-deps/`. Use
 `--skip-ffmpeg --ffmpeg-prefix PATH` to reuse a built Akarin prefix, or `--lsmas-works-dir PATH`
 to read the pinned commit from an existing Git tree. The default output directory,
 `artifacts/native/win-x64/`, contains the DLL, PDB, libdovi license and build manifest.
@@ -111,8 +107,11 @@ their temporary media to verify persistent errors and same-handle recovery.
 AAC sync fixtures use FFprobe's actual muxed stream starts and preserve the
 existing default-PNS decoding cases separately from exact PCM comparisons.
 Fresh AAC/Opus middle and near-EOF reads cover default and resampled output;
-the PNS-disabled AAC controls require exact PCM. The complete
-test process has a 90 second timeout. Use `--native-library` to select another
+the PNS-disabled AAC controls require exact PCM. A fixed 48 kHz MOV fixture covers
+a positive audio start at sample 10464 and a 48-sample final AAC packet. FFmpeg
+`f6a36c7cf` muxed a 0.513-second sine with a 240 ms input offset and AAC PNS
+disabled. Newer muxers can round that packet to a full frame.
+The complete test process has a 90 second timeout. Use `--native-library` to select another
 build and `--artifacts-dir` to choose a different output directory.
 
 ## License

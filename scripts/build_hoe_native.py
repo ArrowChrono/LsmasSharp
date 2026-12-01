@@ -83,7 +83,7 @@ def prefix_contents(prefix):
 def verify_prefix(prefix, expected):
     marker = prefix / "lsmas-build.json"
     if not marker.is_file():
-        raise ValueError("FFmpeg prefix has no build identity; rebuild it with scripts/build_hoe_native.py")
+        raise ValueError("FFmpeg prefix has no build identity; rebuild it with the native build script")
     actual = json.loads(marker.read_text(encoding="utf-8"))
     if actual.get("inputs") != expected:
         raise ValueError("FFmpeg prefix does not match the pinned sources, dependencies or patch; rebuild it")

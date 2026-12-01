@@ -42,7 +42,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ env.FFMPEG_PREFIX }}
-          key: ffmpeg-akarinvs-${{ runner.os }}-${{ env.FFMPEG_COMMIT }}-${{ hashFiles('scripts/build_ffmpeg_lsmas_win64_local_mingw_static.sh') }}
+          key: ffmpeg-akarinvs-${{ runner.os }}-${{ env.FFMPEG_BUILD_KEY }}
 
       - name: Build lsmasnative
         run: python3 scripts/build_akarin_native.py --release --out-dir "$OUT_DIR"
@@ -70,30 +70,21 @@ jobs:
             ${{ env.OUT_DIR }}/libdovi-LICENSE.txt
           if-no-files-found: error
 
-  # windows-smoke:
-  #   name: load the cross-built DLL on Windows
-  #   needs: build
-  #   runs-on: windows-2025
-  #   steps:
-  #     - uses: actions/download-artifact@v8
-  #       with:
-  #         name: lsmasnative-win64-akarinvs
-  #     - name: Check the native build identity
-  #       shell: python
-  #       run: |
-  #         import ctypes
-  #         import json
-  #         from pathlib import Path
-
-  #         manifest = dict(line.split("=", 1) for line in Path("build-manifest.txt").read_text().splitlines())
-  #         dll = ctypes.CDLL(str(Path("lsmasnative.dll").resolve()))
-  #         dll.lsmas_get_versions_json_utf8.restype = ctypes.c_void_p
-  #         dll.lsmas_free.argtypes = [ctypes.c_void_p]
-  #         ptr = dll.lsmas_get_versions_json_utf8(None)
-  #         assert ptr, "native version query failed"
-  #         try:
-  #             versions = json.loads(ctypes.string_at(ptr))
-  #         finally:
-  #             dll.lsmas_free(ptr)
-  #         assert versions["l_smash_works"]["git_head"] == manifest["lsmashworks_commit"][:12]
-  #         assert versions["ffmpeg"]["git_head"] == manifest["ffmpeg_commit"][:12]
+  audio-regression:
+    name: verify Windows audio reads
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v8
+        with:
+          name: lsmasnative-win64-akarinvs
+          path: artifacts/native/win-x64-akarinvs
+      - name: Install media fixture tools
+        run: choco install ffmpeg --no-progress -y
+      - name: Check decoded lengths, index reuse and seeks
+        run: python scripts/test_native_audio_reads.py --native-library artifacts/native/win-x64-akarinvs/lsmasnative.dll

@@ -12,13 +12,18 @@ import urllib.request
 
 # The embeddable Windows Python does not put the script directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_hoe_native import ARCHIVES, FFMPEG_SCRIPT, ROOT, VERSIONS, git, output_path, run, sha256, text_sha256
+from build_hoe_native import (
+    FFMPEG_SCRIPT, ROOT, VERSIONS, build_key, git, output_path, run, sha256,
+    text_sha256, verify_prefix, write_prefix_stamp,
+)
 
 LSW_REPO = "https://github.com/AkarinVS/L-SMASH-Works.git"
 LSW_COMMIT = "024ac718bca701e9175f663cbfd6589fc0c27fdb"
 FFMPEG_REPO = "https://github.com/AkarinVS/FFmpeg"
 FFMPEG_COMMIT = "7cb67626773e3a7fae6520fb9a853d6bd905f7a6"
 FFMPEG_PREFIX = "build-deps/ffmpeg-lsmas-win64-local-mingw-static"
+FFMPEG_PATCH = ROOT / "src/LsmasNative/patches/akarin-ffmpeg-mov-audio-end.patch"
+AUDIO_PATCH = ROOT / "src/LsmasNative/patches/akarin-audio-read-contract.patch"
 OBSERVER_PATCH = ROOT / "src/LsmasNative/patches/akarin-index-observer.patch"
 DOVI_PACKAGE = "mingw-w64-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst"
 DOVI_URL = f"https://repo.msys2.org/mingw/mingw64/{DOVI_PACKAGE}"
@@ -65,18 +70,13 @@ def prepare_source(directory, repo, ref, private):
     run("git", "init", "--quiet", private)
     run("git", "-C", private, "fetch", "--quiet", "--depth=1", directory, commit)
     run("git", "-C", private, "-c", "core.autocrlf=false", "switch", "--quiet", "--detach", "FETCH_HEAD")
-    run("git", "-C", private, "-c", "core.autocrlf=false", "apply", OBSERVER_PATCH)
+    run("git", "-C", private, "-c", "core.autocrlf=false", "apply", OBSERVER_PATCH, AUDIO_PATCH)
 
 
-def verify_ffmpeg(prefix):
-    if (prefix / "lsmas-commit.txt").read_text().strip() != FFMPEG_COMMIT:
-        raise ValueError(f"{prefix} does not contain Akarin FFmpeg {FFMPEG_COMMIT}")
-    for name in ARCHIVES:
-        if not (prefix / "lib" / name).is_file():
-            raise FileNotFoundError(prefix / "lib" / name)
-    for name in ("dav1d", "zlib"):
-        if (prefix / f"{name}-version.txt").read_text().strip() != VERSIONS[f"{name}_version"]:
-            raise ValueError(f"{prefix} has a different {name} version than the build recipe")
+def ffmpeg_inputs():
+    return dict(ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
+                build_script_sha256=text_sha256(ROOT / FFMPEG_SCRIPT),
+                dav1d_version=VERSIONS["dav1d_version"], zlib_version=VERSIONS["zlib_version"])
 
 
 def build_ffmpeg(prefix, jobs):
@@ -104,10 +104,15 @@ def build_ffmpeg(prefix, jobs):
         run(*host, "bash", "-c", '''set -eu
 work=$(mktemp -d -t lsmas-akarin.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
-bash "$1" "$work/install" "$2" 0 "$3" "$4"
+LSMAS_FFMPEG_PATCH="$6" bash "$1" "$work/install" "$2" 0 "$3" "$4"
 cp -R "$work/install" "$5"
-''', "bash", host_path(script), jobs, FFMPEG_REPO, FFMPEG_COMMIT, host_path(stage))
-        verify_ffmpeg(stage)
+''', "bash", host_path(script), jobs, FFMPEG_REPO, FFMPEG_COMMIT, host_path(stage), host_path(FFMPEG_PATCH))
+        if (stage / "lsmas-commit.txt").read_text().strip() != FFMPEG_COMMIT:
+            raise ValueError(f"FFmpeg build did not use {FFMPEG_COMMIT}")
+        for name in ("dav1d", "zlib"):
+            if (stage / f"{name}-version.txt").read_text().strip() != VERSIONS[f"{name}_version"]:
+                raise ValueError(f"FFmpeg build used a different {name} version than the recipe")
+        write_prefix_stamp(stage, ffmpeg_inputs())
         previous = Path(work) / "previous"
         if prefix.exists():
             prefix.rename(previous)
@@ -138,16 +143,23 @@ def main():
     if args.github_env:
         print(f"ZIG_VERSION={VERSIONS['zig_version']}")
         print(f"FFMPEG_COMMIT={FFMPEG_COMMIT}")
+        print(f"FFMPEG_BUILD_KEY={build_key(ffmpeg_inputs())}")
         print(f"FFMPEG_PREFIX={FFMPEG_PREFIX}")
         return
     zig = shutil.which(args.zig)
     if not zig or subprocess.check_output([zig, "version"], text=True).strip() != VERSIONS["zig_version"]:
         parser.error(f"Use Zig {VERSIONS['zig_version']} on PATH or pass --zig")
     prefix = (ROOT / args.ffmpeg_prefix).resolve()
-    if args.rebuild_ffmpeg or (not args.skip_ffmpeg and not prefix.exists()):
+    if args.rebuild_ffmpeg:
         build_ffmpeg(prefix, args.jobs)
     else:
-        verify_ffmpeg(prefix)
+        try:
+            verify_prefix(prefix, ffmpeg_inputs())
+        except (ValueError, OSError) as error:
+            if args.skip_ffmpeg:
+                raise
+            print(f"Building FFmpeg: {error}", flush=True)
+            build_ffmpeg(prefix, args.jobs)
 
     deps = ROOT / "build-deps"
     dovi = prepare_libdovi(deps)
@@ -157,7 +169,7 @@ def main():
                     lsmasnative_git_head=git(ROOT, "rev-parse", "--short=12", "HEAD"),
                     lsmasnative_zig_version=VERSIONS["zig_version"], lsmashworks_git_url=args.lsmas_works_repo,
                     lsmashworks_git_head=LSW_COMMIT[:12], lsmashworks_git_branch=args.lsmas_works_ref_label,
-                    ffmpeg_git_url=FFMPEG_REPO, ffmpeg_git_head=FFMPEG_COMMIT[:12], ffmpeg_git_branch="lsmas",
+                    ffmpeg_git_url=FFMPEG_REPO, ffmpeg_git_head=FFMPEG_COMMIT[:12] + "+mov-audio-end", ffmpeg_git_branch="lsmas",
                     dav1d_version=VERSIONS["dav1d_version"], zlib_version=VERSIONS["zlib_version"])
     with tempfile.TemporaryDirectory(prefix="akarin-", dir=deps) as work:
         private = Path(work) / "source"
@@ -170,10 +182,13 @@ def main():
         for name in ("lsmasnative.dll", "lsmasnative.pdb"):
             shutil.copy2(Path(work) / "install/bin" / name, output / name)
     shutil.copy2(dovi / DOVI_LICENSE, output / "libdovi-LICENSE.txt")
-    manifest = dict(variant="akarinvs", zig_version=VERSIONS["zig_version"], ffmpeg_repo=FFMPEG_REPO,
+    manifest = dict(variant="akarinvs", lsmasnative_version=metadata["lsmasnative_version"],
+                    zig_version=VERSIONS["zig_version"], ffmpeg_repo=FFMPEG_REPO,
                     ffmpeg_ref="lsmas", ffmpeg_commit=FFMPEG_COMMIT, lsmashworks_repo=args.lsmas_works_repo,
                     lsmashworks_ref=args.lsmas_works_ref_label, lsmashworks_commit=LSW_COMMIT,
-                    observer_patch_sha256=text_sha256(OBSERVER_PATCH), libdovi_package=DOVI_PACKAGE,
+                    observer_patch_sha256=text_sha256(OBSERVER_PATCH), audio_patch_sha256=text_sha256(AUDIO_PATCH),
+                    ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH), lsmasnative_git_head=git(ROOT, "rev-parse", "HEAD"),
+                    dll_sha256=sha256(output / "lsmasnative.dll"), libdovi_package=DOVI_PACKAGE,
                     libdovi_sha256=DOVI_SHA256)
     (output / "build-manifest.txt").write_text("".join(f"{key}={value}\n" for key, value in manifest.items()),
                                               encoding="utf-8", newline="\n")

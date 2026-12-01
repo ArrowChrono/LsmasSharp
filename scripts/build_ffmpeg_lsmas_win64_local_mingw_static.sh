@@ -366,9 +366,7 @@ if [ -n "${LSMAS_FFMPEG_SOURCE:-}" ]; then
   # The checked-out submodule stays read-only. Apply maintained patches only to
   # this disposable source copy, before any configure or compile step.
   git -c core.autocrlf=false clone --no-hardlinks "$LSMAS_FFMPEG_SOURCE" FFmpeg
-  git -C FFmpeg checkout --detach "$REF_NAME"
-  git -C FFmpeg apply --check "$LSMAS_FFMPEG_PATCH"
-  git -C FFmpeg apply "$LSMAS_FFMPEG_PATCH"
+  git -C FFmpeg switch --detach "$REF_NAME"
 else
 if [ ! -d FFmpeg/.git ]; then
   rm -rf FFmpeg
@@ -384,9 +382,12 @@ if [ -n "${FFMPEG_RESOLVED_COMMIT:-}" ]; then
   fetch_ref="$FFMPEG_RESOLVED_COMMIT"
 fi
 fetch_git_ref "." "$fetch_ref" || fetch_git_ref "." "$REF_NAME"
-git checkout -f FETCH_HEAD
+git switch --discard-changes --detach FETCH_HEAD
 fi
 cd "$BUILDROOT/FFmpeg"
+if [ -n "${LSMAS_FFMPEG_PATCH:-}" ]; then
+  git apply "$LSMAS_FFMPEG_PATCH"
+fi
 git rev-parse HEAD > "$PREFIX/lsmas-commit.txt"
 git rev-parse --short=12 HEAD > "$PREFIX/lsmas-commit-short.txt"
 git config --get remote.origin.url > "$PREFIX/lsmas-remote.txt" || true

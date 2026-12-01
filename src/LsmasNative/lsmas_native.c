@@ -25,11 +25,11 @@
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 25, 100)
 #include <libavutil/hdr_dynamic_metadata.h>
 #endif
-#if LSMAS_LSW_VARIANT_HOE
 #include <lsmas_ffmpeg_contract.h>
 #if !defined(LSMAS_FFMPEG_MOV_AUDIO_END_FIXED) || LSMAS_FFMPEG_MOV_AUDIO_END_FIXED != 1
-#error HOE builds require the FFmpeg MOV audio end correction
+#error Native audio requires the FFmpeg MOV audio end correction
 #endif
+#if LSMAS_LSW_VARIANT_HOE
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
 #include <libavcodec/packet.h>
@@ -1495,7 +1495,6 @@ static enum AVSampleFormat map_audio_sample_format( lsmas_audio_sample_format_t 
  * bounded suffix, including filter warmup, needs to pass through swresample. */
 static int64_t resampled_audio_length( int64_t input_count, int input_rate, int output_rate )
 {
-#if LSMAS_LSW_VARIANT_HOE
     if( input_rate <= 0 || output_rate <= 0 || input_count < 0 )
         return -1;
     if( input_rate == output_rate || input_count == 0 )
@@ -1510,9 +1509,16 @@ static int64_t resampled_audio_length( int64_t input_count, int input_rate, int 
     if( capacity64 > INT_MAX )
         return -1;
     SwrContext *swr = NULL;
+#if LSMAS_LSW_VARIANT_HOE
     AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
     if( swr_alloc_set_opts2( &swr, &mono, AV_SAMPLE_FMT_FLT, output_rate,
-                            &mono, AV_SAMPLE_FMT_FLT, input_rate, 0, NULL ) < 0 || swr_init( swr ) < 0 )
+                            &mono, AV_SAMPLE_FMT_FLT, input_rate, 0, NULL ) < 0 )
+        return -1;
+#else
+    swr = swr_alloc_set_opts( NULL, AV_CH_LAYOUT_MONO, AV_SAMPLE_FMT_FLT, output_rate,
+                             AV_CH_LAYOUT_MONO, AV_SAMPLE_FMT_FLT, input_rate, 0, NULL );
+#endif
+    if( !swr || swr_init( swr ) < 0 )
     {
         swr_free( &swr );
         return -1;
@@ -1547,14 +1553,10 @@ static int64_t resampled_audio_length( int64_t input_count, int input_rate, int 
     av_free( output );
     swr_free( &swr );
     return count < 0 ? -1 : omitted * output_period + count;
-#else
-    return av_rescale_rnd( input_count, output_rate, input_rate, AV_ROUND_UP );
-#endif
 }
 
 static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
 {
-#if LSMAS_LSW_VARIANT_HOE
     lwlibav_audio_decode_handler_t *adhp = h->adhp;
     int rate = adhp->ctx->sample_rate;
     int64_t input_count = 0;
@@ -1576,21 +1578,65 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     }
     adhp->pcm_sample_count = output_count;
     return output_count;
-#else
-    return (int64_t)lwlibav_audio_count_overall_pcm_samples( h->adhp, h->aohp->output_sample_rate );
-#endif
 }
 
-/* The index counts coded frame samples; rendering trims encoder priming and
- * trailing padding. Keep the seek index on that same decoded timeline,
- * including cached old indexes. */
+#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 2
+#error HOE builds require the seek-aware audio read contract dependency patch
+#elif !LSMAS_LSW_VARIANT_HOE && !defined(LSMAS_AKARIN_AUDIO_READ_CONTRACT)
+#error Akarin builds require the seek-aware audio read contract dependency patch
+#endif
+
+static uint32_t audio_boundary_padding( lwlibav_audio_decode_handler_t *adhp, const AVPacket *packet,
+                                        int tail, int last_coded_length )
+{
+#if LIBAVCODEC_VERSION_MAJOR < 59
+    int size = 0;
+#else
+    size_t size = 0;
+#endif
+    const uint8_t *side = av_packet_get_side_data( packet, AV_PKT_DATA_SKIP_SAMPLES, &size );
+    uint32_t skip = size >= 10 ? AV_RL32( side + (tail ? 4 : 0) ) : 0;
+    enum AVCodecID codec = adhp->ctx->codec_id;
+    if( !tail )
+        return codec == AV_CODEC_ID_OPUS && adhp->ctx->initial_padding > 0
+             ? FFMAX( skip, (uint32_t)adhp->ctx->initial_padding ) : skip;
+    if( skip || packet->duration <= 0 )
+        return skip;
+
+    audio_frame_info_t *last = &adhp->frame_list[adhp->frame_count];
+    int rate = last->sample_rate > 0 ? last->sample_rate : adhp->ctx->sample_rate;
+    if( rate <= 0 )
+        return 0;
+    AVRational samples = { 1, rate };
+    int64_t duration = av_rescale_q( packet->duration, adhp->time_base, samples );
+    /* MOV can deliver the duration of a partial AAC packet without attaching
+     * discard side data. The index still records the full coded frame. */
+    if( codec == AV_CODEC_ID_AAC && adhp->format->iformat == av_find_input_format( "mov" ) )
+        return duration >= 0 && duration < last_coded_length ? last_coded_length - duration : 0;
+    if( codec != AV_CODEC_ID_OPUS || size >= 10 )
+        return 0;
+
+    AVStream *stream = adhp->format->streams[adhp->stream_index];
+    if( !strcmp( adhp->format->iformat->name, "ogg" ) && stream->duration > 0 )
+    {
+        /* Seeking to the EOS page can lose its discard metadata. The final
+         * granule includes pre-skip, which the index has already removed. */
+        int64_t declared = av_rescale_q( stream->duration, stream->time_base, samples ) - adhp->ctx->initial_padding;
+        int64_t indexed = 0;
+        for( uint32_t i = 1; i <= adhp->frame_count; ++i )
+            indexed += adhp->frame_list[i].length;
+        if( indexed > declared && indexed - declared <= last->length )
+            return indexed - declared;
+    }
+    return duration >= 0 && duration < last->length ? last->length - duration : 0;
+}
+
+/* Re-read the boundary packets on open. Indexes on disk, including those
+ * from previous releases, continue to store coded sample counts. */
 static int trim_audio_index_padding( lsmas_handle_t *h )
 {
-#if LSMAS_LSW_VARIANT_HOE
-#if !defined(LSMAS_HOE_AUDIO_READ_CONTRACT) || LSMAS_HOE_AUDIO_READ_CONTRACT < 2
-#error HOE builds require the seek-aware audio read contract dependency patch
-#endif
     lwlibav_audio_decode_handler_t *adhp = h->adhp;
+    int last_coded_length = adhp->frame_list[adhp->frame_count].length;
     for( int tail = 0; tail < 2; ++tail )
     {
         uint32_t number = tail ? adhp->frame_count : 1;
@@ -1599,17 +1645,18 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
         int flags = AVSEEK_FLAG_BACKWARD;
         if( timestamp == AV_NOPTS_VALUE )
         {
+            if( target->file_offset < 0 )
+                continue;
             timestamp = target->file_offset;
             flags |= AVSEEK_FLAG_BYTE;
         }
-        if( timestamp < 0 && (flags & AVSEEK_FLAG_BYTE) )
-            return 0;
         if( av_seek_frame( adhp->format, adhp->stream_index, timestamp, flags ) < 0 )
             return -1;
         AVPacket *packet = av_packet_alloc();
         if( !packet )
             return -1;
         int matched = 0;
+        uint32_t skip = 0;
         while( av_read_frame( adhp->format, packet ) >= 0 )
         {
             if( packet->stream_index == adhp->stream_index
@@ -1617,39 +1664,8 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
                     || (target->pts == AV_NOPTS_VALUE && target->dts != AV_NOPTS_VALUE && packet->dts == target->dts)
                     || (target->pts == AV_NOPTS_VALUE && target->dts == AV_NOPTS_VALUE && packet->pos == target->file_offset)) )
             {
-                size_t size = 0;
-                uint8_t *side = av_packet_get_side_data( packet, AV_PKT_DATA_SKIP_SAMPLES, &size );
-                uint32_t skip = size >= 10 ? AV_RL32( side + (tail ? 4 : 0) ) : 0;
-                if( adhp->ctx->codec_id == AV_CODEC_ID_OPUS )
-                {
-                    if( !tail )
-                        skip = FFMAX( skip, (uint32_t)adhp->ctx->initial_padding );
-                    else if( size < 10 && packet->duration > 0 )
-                    {
-                        int64_t duration = av_rescale_q( packet->duration, adhp->time_base, (AVRational){ 1, target->sample_rate } );
-                        AVStream *stream = adhp->format->streams[adhp->stream_index];
-                        if( !strcmp( adhp->format->iformat->name, "ogg" ) && stream->duration > 0 )
-                        {
-                            int64_t declared = av_rescale_q( stream->duration, stream->time_base, (AVRational){ 1, target->sample_rate } ) - adhp->ctx->initial_padding;
-                            int64_t indexed = 0;
-                            for( uint32_t i = 1; i <= adhp->frame_count; ++i )
-                                indexed += adhp->frame_list[i].length;
-                            if( indexed > declared && indexed - declared <= target->length )
-                                duration = target->length - (indexed - declared);
-                        }
-                        if( duration < target->length )
-                            skip = target->length - duration;
-                    }
-                }
-                if( tail ) adhp->trailing_padding = skip;
-                else adhp->initial_padding = skip;
-                for( uint32_t i = number; skip && i >= 1 && i <= adhp->frame_count; tail ? --i : ++i )
-                {
-                    uint32_t amount = FFMIN( skip, (uint32_t)adhp->frame_list[i].length );
-                    adhp->frame_list[i].length -= amount;
-                    skip -= amount;
-                }
-                matched = skip == 0;
+                skip = audio_boundary_padding( adhp, packet, tail, last_coded_length );
+                matched = 1;
                 break;
             }
             av_packet_unref( packet );
@@ -1657,14 +1673,31 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
         av_packet_free( &packet );
         if( !matched )
             return -1;
+        if( !tail )
+            adhp->initial_padding = skip;
+#if LSMAS_LSW_VARIANT_HOE
+        else
+            adhp->trailing_padding = skip;
+#endif
+        for( uint32_t i = number; skip && i >= 1 && i <= adhp->frame_count; tail ? --i : ++i )
+        {
+            audio_frame_info_t *frame = &adhp->frame_list[i];
+            if( frame->length < 0 )
+                return -1;
+            uint32_t amount = FFMIN( skip, (uint32_t)frame->length );
+#if !LSMAS_LSW_VARIANT_HOE
+            if( tail ) frame->discard_samples = amount;
+            else       frame->skip_samples = amount;
+#endif
+            frame->length -= amount;
+            skip -= amount;
+        }
+        if( skip )
+            return -1;
     }
     if( h->audio_sync_to_video )
         h->lwh.av_gap += adhp->initial_padding;
     return 0;
-#else
-    (void)h;
-    return 0;
-#endif
 }
 
 static int setup_audio_rendering( lsmas_handle_t *h, const lsmas_audio_open_options_t *opt_in )

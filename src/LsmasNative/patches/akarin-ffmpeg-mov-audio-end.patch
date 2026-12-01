@@ -1,0 +1,25 @@
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -8042,9 +8042,21 @@ static int mov_read_packet(AVFormatContext *s, AVPacket *pkt)
+         int64_t next_dts = (sc->current_sample < st->nb_index_entries) ?
+             st->index_entries[sc->current_sample].timestamp : st->duration;
+ 
++        /* The final audio packet can be shorter than a coded frame. Use the
++         * absolute edit-list end, including an initial empty edit. The parser
++         * can restore the coded duration, so also bound its decoded samples. */
++        if (sc->current_sample == st->nb_index_entries && !mov->fragment.found_tfhd &&
++            st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && st->codecpar->sample_rate > 0 &&
++            st->start_time != AV_NOPTS_VALUE && st->duration > 0 && st->start_time <= INT64_MAX - st->duration) {
++            int64_t end_sample;
++            next_dts = st->start_time + st->duration;
++            end_sample = av_rescale_q(next_dts, st->time_base, (AVRational){ 1, st->codecpar->sample_rate });
++            if (end_sample != INT64_MIN && !st->internal->first_discard_sample && !st->internal->last_discard_sample)
++                st->internal->first_discard_sample = st->internal->last_discard_sample = end_sample;
++        }
+         if (next_dts >= pkt->dts)
+-            pkt->duration = next_dts - pkt->dts;
++            pkt->duration = av_sat_sub64(next_dts, pkt->dts);
+         pkt->pts = pkt->dts;
+     }
+     if (st->discard == AVDISCARD_ALL)
+         goto retry;

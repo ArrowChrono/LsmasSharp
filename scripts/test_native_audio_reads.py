@@ -75,9 +75,11 @@ class NativeAudioReadTests(unittest.TestCase):
         return text
 
     @contextmanager
-    def opened(self, path, av_sync=1, sample_rate=0, expected_format=(48000, 1, 2)):
+    def opened(self, path, av_sync=1, sample_rate=0, expected_format=(48000, 1, 2), cachefile=None):
         options = Options(stream_index=-1, threads=1, av_sync=av_sync,
-                          ff_loglevel=-8, cache_index=0, sample_format=1, sample_rate=sample_rate)
+                          ff_loglevel=-8, cache_index=int(cachefile is not None),
+                          cachefile=str(cachefile.resolve()).encode() if cachefile else None,
+                          sample_format=1, sample_rate=sample_rate)
         error = c.c_void_p()
         handle = self.native.lsmas_audio_open_utf8(str(path.resolve()).encode("utf-8"), c.byref(options), c.byref(error))
         self.assertTrue(handle, self.error_text(error))
@@ -334,6 +336,36 @@ class NativeAudioReadTests(unittest.TestCase):
                                 sequential.extend(samples)
                             self.assert_samples_equal(whole, sequential)
 
+    def test_compressed_cached_index_reads_match_independent_decode(self):
+        for codec, extension, rate in [("libmp3lame", "mp3", 44100), ("aac", "m4a", 44100), ("libopus", "opus", 48000)]:
+            media = self.generated_codec_media(codec, extension, "1.013")
+            count = self.valid_codec_frames(media, codec, "1.013", rate)
+            index = media.with_suffix(".lwi")
+            # Older FFmpeg CLIs emit the whole last AAC frame. Only PCM inside
+            # the container's declared range belongs to the reference.
+            pcm = self.ffmpeg_samples(media, rate)[:count * 2]
+            self.assertEqual(count * 2, len(pcm))
+            for cached in (False, True):
+                with self.subTest(codec=codec, existing_index=cached):
+                    before = index.stat().st_mtime_ns if cached else None
+                    with self.opened(media, cachefile=index, expected_format=(rate, 2, 2)) as (handle, info):
+                        self.assertEqual((count, 0, count), (info.decoded_samples, info.delay_samples, info.total_samples))
+                        for start, length in [(0, count), (count - 137, 160), (count // 2, 173), (-11, 87)]:
+                            lo, hi = max(0, start), min(count, start + length)
+                            actual = self.checked_samples(handle, start, length, 2)
+                            self.assertEqual([0] * (lo - start) * 2, actual[:(lo - start) * 2])
+                            self.assertEqual([0] * (start + length - hi) * 2, actual[(hi - start) * 2:])
+                            signal = actual[(lo - start) * 2:(hi - start) * 2]
+                            expected = pcm[lo * 2:hi * 2]
+                            if codec == "libopus" and lo > 0:
+                                self.assert_signal_preserved(expected, signal, rate, 2)
+                            else:
+                                # Independent decoder builds can round S16 conversion differently.
+                                self.assertLessEqual(max(abs(a - b) for a, b in zip(expected, signal)), 2)
+                    self.assertTrue(index.is_file())
+                    if cached:
+                        self.assertEqual(before, index.stat().st_mtime_ns)
+
     def test_fresh_aac_and_opus_middle_and_near_eof_reads_recover_to_head(self):
         for codec, extension, native_rate in [("aac", "m4a", 44100), ("libopus", "opus", 48000)]:
             media = self.generated_codec_media(codec, extension, "1.013")
@@ -405,15 +437,20 @@ class NativeAudioReadTests(unittest.TestCase):
             self.assertNotEqual([0] * 256, samples)
 
     def test_aac_priming_is_not_applied_twice_to_video_sync(self):
-        for video_delay, audio_delay, expected_delay in [(0, 0, 0), (0, 0.24, 11520), (0.24, 0, -11520)]:
-            with self.subTest(delay=expected_delay):
-                media = self.directory / f"aac-sync-{expected_delay}.mp4"
-                subprocess.run([
-                    ARGS.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
-                    "-itsoffset", str(video_delay), "-f", "lavfi", "-i", "color=s=16x16:r=25:d=2",
-                    "-itsoffset", str(audio_delay), "-i", str(self.source),
-                    "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-fps_mode", "passthrough", "-c:a", "aac", "-aac_pns", "0", "-t", "1.2", str(media),
-                ], check=True, timeout=10)
+        for video_delay, audio_delay, partial_tail in [(0, 0, False), (0, 0.24, False),
+                                                       (0.24, 0, False), (0, 0.24, True)]:
+            with self.subTest(video_delay=video_delay, audio_delay=audio_delay, partial_tail=partial_tail):
+                media = self.directory / f"aac-sync-{video_delay}-{audio_delay}-{partial_tail}.mp4"
+                if partial_tail:
+                    shutil.copyfile(pathlib.Path(__file__).with_name("fixtures") / "aac-positive-partial.mp4", media)
+                else:
+                    subprocess.run([
+                        ARGS.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-itsoffset", str(video_delay), "-f", "lavfi", "-i", "color=s=16x16:r=25:d=2",
+                        "-itsoffset", str(audio_delay), "-i", str(self.source),
+                        "-map", "0:v", "-map", "1:a", "-c:v", "mpeg4", "-fps_mode", "passthrough",
+                        "-c:a", "aac", "-aac_pns", "0", "-t", "1.2", str(media),
+                    ], check=True, timeout=10)
                 metadata = subprocess.run([
                     ARGS.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(media),
                 ], check=True, capture_output=True, timeout=10)
@@ -424,6 +461,8 @@ class NativeAudioReadTests(unittest.TestCase):
                 # positive AAC offsets may retain the coded priming packet.
                 audio = next(stream for stream in streams if stream["codec_type"] == "audio")
                 valid_frames = round(Fraction(audio["duration_ts"]) * Fraction(audio["time_base"]) * 48000)
+                if partial_tail:
+                    self.assertEqual((10464, 25648), (audio["start_pts"], valid_frames))
                 for requested_rate in (0, 32000, 44100):
                     rate = requested_rate or 48000
                     expected_delay = math.ceil((starts["audio"] - starts["video"]) * rate)

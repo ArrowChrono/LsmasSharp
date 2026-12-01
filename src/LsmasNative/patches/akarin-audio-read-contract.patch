@@ -1,0 +1,316 @@
+diff --git a/common/audio_output.c b/common/audio_output.c
+index 5029167..3bc8810 100644
+--- a/common/audio_output.c
++++ b/common/audio_output.c
+@@ -29,6 +29,7 @@ extern "C"
+ #include <libavcodec/avcodec.h>
+ #include <libswresample/swresample.h>
+ #include <libavutil/mem.h>
++#include <libavutil/intreadwrite.h>
+ #ifdef __cplusplus
+ }
+ #endif  /* __cplusplus */
+@@ -49,14 +50,26 @@ static int consume_decoded_audio_samples
+ {
+     /* Input */
+     uint8_t *in_data[32];
+-    int decoded_data_offset = sample_offset * aohp->input_block_align;
+-    for( int i = 0; i < aohp->input_planes; i++ )
+-        in_data[i] = frame->extended_data[i] + decoded_data_offset;
++    if( sample_offset >= 0 )
++        for( int i = 0; i < aohp->input_planes; i++ )
++            in_data[i] = frame->extended_data[i] + sample_offset * aohp->input_block_align;
+     audio_samples_t in;
+     in.channel_layout = frame->channel_layout;
+     in.sample_count   = input_sample_count;
+     in.sample_format  = (enum AVSampleFormat)frame->format;
+-    in.data           = in_data;
++    in.data           = sample_offset >= 0 ? in_data : NULL;
++    /* Seek preroll goes through the filter on the same phase as a full read. */
++    while( aohp->skip_decoded_samples )
++    {
++        uint8_t discard[4096];
++        uint8_t *out = discard;
++        int capacity = (int)FFMIN( aohp->skip_decoded_samples, sizeof(discard) / aohp->output_block_align );
++        int dropped = swr_convert( aohp->swr_ctx, &out, capacity, (const uint8_t **)in.data, in.sample_count );
++        if( dropped <= 0 )
++            return 0;
++        in.sample_count = 0;
++        aohp->skip_decoded_samples -= dropped;
++    }
+     /* Output */
+     uint8_t *resampled_buffer = NULL;
+     if( aohp->s24_output )
+@@ -143,7 +156,10 @@ uint64_t output_pcm_samples_from_packet
+         }
+         else if( !decode_complete )
+         {
+-            /* No more PCM audio samples in this stream. */
++            /* Only decoder EOF may flush the resampling filter. */
++            int drained = consume_decoded_audio_samples( aohp, frame_buffer, 0, (int)aohp->request_length, output_buffer, -1 );
++            output_length += drained;
++            aohp->request_length -= drained;
+             *output_flags |= AUDIO_OUTPUT_ENOUGH;
+             break;
+         }
+@@ -181,13 +197,22 @@ uint64_t output_pcm_samples_from_packet
+             }
+             /* Process decoded audio samples. */
+             int decoded_length = frame_buffer->nb_samples;
++            AVFrameSideData *side = av_frame_get_side_data( frame_buffer, AV_FRAME_DATA_SKIP_SAMPLES );
++            uint32_t skip = side && side->size >= 10 ? AV_RL32( side->data ) : 0;
++            uint32_t discard = side && side->size >= 10 ? AV_RL32( side->data + 4 ) : 0;
++            if( skip > (uint32_t)decoded_length || discard > (uint32_t)decoded_length - skip )
++            {
++                *output_flags |= AUDIO_DECODER_ERROR | AUDIO_OUTPUT_ENOUGH;
++                break;
++            }
++            decoded_length -= skip + discard;
+             if( decoded_length > aohp->output_sample_offset )
+             {
+                 /* Send decoded audio data to resampler and get desired resampled audio as you want as much as possible. */
+                 int useful_length = (int)(decoded_length - aohp->output_sample_offset);
+                 int resampled_length = consume_decoded_audio_samples( aohp, frame_buffer,
+                                                                       useful_length, (int)aohp->request_length,
+-                                                                      output_buffer, (int)aohp->output_sample_offset );
++                                                                      output_buffer, (int)(skip + aohp->output_sample_offset) );
+                 output_length        += resampled_length;
+                 aohp->request_length -= resampled_length;
+                 aohp->output_sample_offset = 0;
+diff --git a/common/lwlibav_audio.c b/common/lwlibav_audio.c
+index 1d3754c..304475a 100644
+--- a/common/lwlibav_audio.c
++++ b/common/lwlibav_audio.c
+@@ -30,6 +30,7 @@ extern "C"
+ #include <libavcodec/avcodec.h>         /* Decoder */
+ #include <libswresample/swresample.h>   /* Resampler/Buffer */
+ #include <libavutil/mem.h>
++#include <libavutil/intreadwrite.h>
+ #include <libavutil/opt.h>
+ #ifdef __cplusplus
+ }
+@@ -263,23 +264,22 @@ static int find_start_audio_frame
+     uint64_t current_frame_pos               = 0;
+     uint64_t next_frame_pos                  = 0;
+     int      current_sample_rate             = frame_list[frame_number].sample_rate > 0 ? frame_list[frame_number].sample_rate : adhp->ctx->sample_rate;
+-    int      current_frame_length            = frame_list[frame_number].length;
++    uint64_t input_frame_start               = 0;
+     uint64_t resampled_sample_count          = 0;   /* the number of accumulated PCM samples after resampling per sequence */
+     uint64_t pcm_sample_count                = 0;   /* the number of accumulated PCM samples before resampling per sequence */
+     uint64_t prior_sequences_resampled_count = 0;   /* the number of accumulated PCM samples of all prior sequences */
+     do
+     {
+         current_frame_pos = next_frame_pos;
+-        if( (current_sample_rate != frame_list[frame_number].sample_rate && frame_list[frame_number].sample_rate > 0)
+-         || current_frame_length != frame_list[frame_number].length )
++        if( current_sample_rate != frame_list[frame_number].sample_rate && frame_list[frame_number].sample_rate > 0 )
+         {
+             /* Encountered a new sequence. */
+             prior_sequences_resampled_count += resampled_sample_count;
+             pcm_sample_count = 0;
+             current_sample_rate  = frame_list[frame_number].sample_rate > 0 ? frame_list[frame_number].sample_rate : adhp->ctx->sample_rate;
+-            current_frame_length = frame_list[frame_number].length;
+         }
+-        pcm_sample_count += (uint64_t)current_frame_length;
++        input_frame_start = pcm_sample_count;
++        pcm_sample_count += frame_list[frame_number].length;
+         resampled_sample_count = output_sample_rate == current_sample_rate || pcm_sample_count == 0
+                                ? pcm_sample_count
+                                : (pcm_sample_count * output_sample_rate - 1) / current_sample_rate + 1;
+@@ -289,21 +289,54 @@ static int find_start_audio_frame
+         ++frame_number;
+     } while( frame_number <= adhp->frame_count );
+     *start_offset = start_frame_pos - current_frame_pos;
+-    if( *start_offset && current_sample_rate != output_sample_rate )
+-        *start_offset = (*start_offset * current_sample_rate - 1) / output_sample_rate + 1;
++    if( current_sample_rate != output_sample_rate )
++        *start_offset = av_rescale_rnd( start_frame_pos - prior_sequences_resampled_count,
++                                       current_sample_rate, output_sample_rate, AV_ROUND_DOWN ) - input_frame_start;
+     if( frame_number > 1 )
+     {
+-        /* Add pre-roll samples if needed.
+-         * The condition is irresponsible. Patches welcome. */
+-        enum AVCodecID codec_id = adhp->exh.entries[ frame_list[frame_number].extradata_index ].codec_id;
+-        const AVCodecDescriptor *desc = avcodec_descriptor_get( codec_id );
+-        if( (desc->props & AV_CODEC_PROP_LOSSY)
+-         && frame_list[frame_number].extradata_index == frame_list[frame_number - 1].extradata_index )
+-            *start_offset += (uint64_t)frame_list[--frame_number].length;
++        int config = frame_list[frame_number].extradata_index;
++        enum AVCodecID codec = adhp->exh.entries[config].codec_id;
++        const AVCodecDescriptor *desc = avcodec_descriptor_get( codec );
++        int64_t preroll = adhp->ctx->seek_preroll;
++        if( codec == AV_CODEC_ID_OPUS )
++            preroll = FFMAX( preroll, av_rescale_rnd( 80, current_sample_rate, 1000, AV_ROUND_UP ) );
++        if( codec == AV_CODEC_ID_MP3 )
++            /* Refill the bit reservoir and allow two frames for synthesis overlap. */
++            preroll = FFMAX( preroll, av_rescale_rnd( 511 * 8, current_sample_rate,
++                FFMAX( adhp->ctx->bit_rate, 8000 ), AV_ROUND_UP ) + 2 * frame_list[frame_number - 1].length );
++        if( desc && (desc->props & AV_CODEC_PROP_LOSSY) )
++            preroll = FFMAX( preroll, 1 );
++        while( preroll > 0 && frame_number > 1 && frame_list[frame_number - 1].extradata_index == config )
++        {
++            int length = frame_list[--frame_number].length;
++            *start_offset += length;
++            preroll -= length;
++        }
+     }
+     return frame_number;
+ }
+ 
++/* The demuxer and a fresh decoder may generate different skip metadata after a
++ * seek. Replay the trims from the index before handing the packet to libavcodec. */
++static int set_indexed_padding( lwlibav_audio_decode_handler_t *adhp, AVPacket *pkt, uint32_t number )
++{
++    audio_frame_info_t *frame = &adhp->frame_list[number];
++    int size = 0;
++    uint8_t *side = av_packet_get_side_data( pkt, AV_PKT_DATA_SKIP_SAMPLES, &size );
++    if( !side && !frame->skip_samples && !frame->discard_samples && adhp->ctx->codec_id != AV_CODEC_ID_OPUS )
++        return 0;
++    if( size < 10 )
++    {
++        side = av_packet_new_side_data( pkt, AV_PKT_DATA_SKIP_SAMPLES, 10 );
++        if( !side )
++            return -1;
++        memset( side, 0, 10 );
++    }
++    AV_WL32( side, frame->skip_samples );
++    AV_WL32( side + 4, frame->discard_samples );
++    return 0;
++}
++
+ static inline void make_decodable_packet
+ (
+     AVPacket *alt_pkt,
+@@ -327,6 +360,23 @@ static uint32_t get_audio_rap
+         --rap_number;
+     if( rap_number == 0 )
+         rap_number = 1;
++    if( adhp->ctx->codec_id == AV_CODEC_ID_OPUS && !strcmp( adhp->format->iformat->name, "ogg" ) )
++    {
++        /* An Ogg seek lands on a page. Enter the EOS page sequentially so the
++         * running DTS includes the packets preceding its final granule. */
++        audio_frame_info_t *frames = adhp->frame_list;
++        if( frames[rap_number].file_offset >= 0 )
++        {
++            while( rap_number > 1 && frames[rap_number].file_offset == frames[rap_number - 1].file_offset )
++                --rap_number;
++            if( rap_number > 1 && frames[rap_number].file_offset == frames[adhp->frame_count].file_offset )
++            {
++                --rap_number;
++                while( rap_number > 1 && frames[rap_number].file_offset == frames[rap_number - 1].file_offset )
++                    --rap_number;
++            }
++        }
++    }
+     return rap_number;
+ }
+ 
+@@ -446,7 +496,7 @@ retry_seek:;
+             no_output_audio_decoding( adhp->ctx, alter_pkt, picture );
+         }
+         if( lwlibav_get_av_frame( adhp->format, adhp->stream_index, i, pkt ) )
+-            break;
++            return 0;
+         if( !match && error_count <= MAX_ERROR_COUNT )
+         {
+             /* Shift the current frame number in order to match file offset, PTS or DTS
+@@ -478,6 +528,8 @@ retry_seek:;
+             }
+             match = 1;
+         }
++        if( set_indexed_padding( adhp, pkt, i ) < 0 )
++            return 0;
+         ++i;
+     }
+     return rap_number;
+@@ -532,6 +584,15 @@ uint64_t lwlibav_audio_get_pcm_samples
+             aohp->request_length -= silence_length;
+             start_frame_pos = 0;
+         }
++        aohp->skip_decoded_samples = 0;
++        if( start_frame_pos && aohp->output_sample_rate != adhp->ctx->sample_rate )
++        {
++            uint64_t period = aohp->output_sample_rate / av_gcd( aohp->output_sample_rate, adhp->ctx->sample_rate );
++            uint64_t aligned = start_frame_pos / period * period;
++            aligned = aligned > 32 * period ? aligned - 32 * period : 0;
++            aohp->skip_decoded_samples = start_frame_pos - aligned;
++            start_frame_pos = aligned;
++        }
+         frame_number = find_start_audio_frame( adhp, aohp->output_sample_rate, start_frame_pos, &aohp->output_sample_offset );
+ retry_seek:
+         av_packet_unref( pkt );
+@@ -558,8 +619,11 @@ retry_seek:
+             lwlibav_flush_buffers( (lwlibav_decode_handler_t *)adhp );
+         if( adhp->error )
+             return 0;
++        adhp->ctx->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
+         /* Seek and get a audio packet. */
+         rap_number = seek_audio( adhp, frame_number, past_rap_number, pkt, output_flags != AUDIO_OUTPUT_NO_FLAGS ? adhp->frame_buffer : NULL );
++        if( !rap_number )
++            return 0;
+         already_gotten = 1;
+     }
+     do
+@@ -584,7 +648,9 @@ retry_seek:
+         else if( alter_pkt->size <= 0 )
+         {
+             /* Getting an audio packet must be after flushing all remaining samples in resampler's FIFO buffer. */
+-            lwlibav_get_av_frame( adhp->format, adhp->stream_index, frame_number, pkt );
++            if( lwlibav_get_av_frame( adhp->format, adhp->stream_index, frame_number, pkt )
++             || set_indexed_padding( adhp, pkt, frame_number ) < 0 )
++                goto audio_out;
+             make_decodable_packet( alter_pkt, pkt );
+         }
+         /* Decode and output from an audio packet. */
+diff --git a/common/lwlibav_audio_internal.h b/common/lwlibav_audio_internal.h
+index 3aa24fa..46993c6 100644
+--- a/common/lwlibav_audio_internal.h
++++ b/common/lwlibav_audio_internal.h
+@@ -20,6 +20,8 @@
+ 
+ /* This file is available under an ISC license. */
+ 
++#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 1
++
+ typedef struct
+ {
+     int64_t  pts;
+@@ -30,6 +32,8 @@ typedef struct
+     uint8_t  keyframe;
+     int      length;
+     int      sample_rate;
++    uint32_t skip_samples;
++    uint32_t discard_samples;
+ } audio_frame_info_t;
+ 
+ struct lwlibav_audio_decode_handler_tag
+@@ -57,6 +61,7 @@ struct lwlibav_audio_decode_handler_tag
+     /* */
+     AVPacket            packet;         /* for getting and freeing */
+     AVPacket            alter_packet;   /* for consumed by the decoder instead of 'packet'. */
++    uint32_t            initial_padding;
+     uint32_t            frame_length;
+     uint32_t            last_frame_number;
+     uint64_t            pcm_sample_count;
+diff --git a/common/resample.c b/common/resample.c
+index 71c3d82..de7b3f3 100644
+--- a/common/resample.c
++++ b/common/resample.c
+@@ -98,16 +98,7 @@ int resample_audio(SwrContext *swr, audio_samples_t *out, audio_samples_t *in )
+     int out_channels = get_channel_layout_nb_channels( out->channel_layout );
+     int block_align = av_get_bytes_per_sample( out->sample_format ) * out_channels;
+     int request_sample_count = out->sample_count;
+-    if( swr_get_delay( swr,  request_sample_count) > 0 )
+-    {
+-        int resampled_count = swr_convert( swr, out->data, request_sample_count, NULL, 0 );
+-        if( resampled_count < 0 )
+-            return 0;
+-        request_sample_count -= resampled_count;
+-        *out->data += resampled_count * block_align;
+-    }
+-    uint8_t **in_data = in->sample_count > 0 ? in->data : NULL;
+-	const uint8_t **indata = (const uint8_t**)in_data;
++    const uint8_t **indata = (const uint8_t **)in->data;
+     int resampled_count = swr_convert( swr, out->data, request_sample_count,
+                                                      indata,  in->sample_count );
+     if( resampled_count < 0 )
