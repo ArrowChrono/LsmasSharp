@@ -927,79 +927,36 @@ static int update_info( lsmas_handle_t *h, int requested_repeat_mode, const lwli
     return 0;
 }
 
-static int choose_best_stream_index_utf8( const char *file_path_utf8, enum AVMediaType type, int *out_stream_index )
+#if LSMAS_LSW_VARIANT_HOE
+static int choose_best_video_stream_index_utf8( const char *file_path_utf8 )
 {
-    if( !out_stream_index )
-        return -1;
-    *out_stream_index = -1;
-
-    if( !file_path_utf8 || !file_path_utf8[0] )
-        return -1;
-
     AVFormatContext *fmt = NULL;
-    int ret = avformat_open_input( &fmt, file_path_utf8, NULL, NULL );
-    if( ret < 0 || !fmt )
-    {
-        if( fmt )
-            avformat_close_input( &fmt );
+    if( avformat_open_input( &fmt, file_path_utf8, NULL, NULL ) < 0 )
         return -1;
-    }
 
     (void)avformat_find_stream_info( fmt, NULL );
-
     int best = -1;
     int64_t best_score = INT64_MIN;
-    for( unsigned i = 0; i < (unsigned)fmt->nb_streams; i++ )
+    for( unsigned i = 0; i < fmt->nb_streams; i++ )
     {
-        AVStream *st = fmt->streams[i];
-        if( !st || !st->codecpar )
+        const AVStream *st = fmt->streams[i];
+        if( !st || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO )
             continue;
-        if( st->codecpar->codec_type != type )
-            continue;
-
-        int is_default = (st->disposition & AV_DISPOSITION_DEFAULT) ? 1 : 0;
-        int64_t score = 0;
-
-        if( type == AVMEDIA_TYPE_VIDEO )
-        {
-            int64_t w = st->codecpar->width > 0 ? st->codecpar->width : 0;
-            int64_t h = st->codecpar->height > 0 ? st->codecpar->height : 0;
-            score = w * h;
-            if( is_default )
-                score += (int64_t)1e12;
-        }
-        else if( type == AVMEDIA_TYPE_AUDIO )
-        {
-#if LSMAS_LSW_VARIANT_HOE
-            int64_t ch = st->codecpar->ch_layout.nb_channels > 0 ? st->codecpar->ch_layout.nb_channels : 0;
-#else
-            int64_t ch = st->codecpar->channels > 0 ? st->codecpar->channels : 0;
-#endif
-            int64_t sr = st->codecpar->sample_rate > 0 ? st->codecpar->sample_rate : 0;
-            score = ch * 100000 + sr;
-            if( is_default )
-                score += (int64_t)1e12;
-        }
-        else
-        {
-            score = is_default ? 1 : 0;
-        }
-
+        int64_t w = FFMAX( st->codecpar->width, 0 );
+        int64_t h = FFMAX( st->codecpar->height, 0 );
+        int64_t score = w * h;
+        if( st->disposition & AV_DISPOSITION_DEFAULT )
+            score += INT64_C(1000000000000);
         if( score > best_score )
         {
             best_score = score;
-            best = (int)st->index;
+            best = st->index;
         }
     }
-
     avformat_close_input( &fmt );
-
-    if( best < 0 )
-        return -1;
-
-    *out_stream_index = best;
-    return 0;
+    return best;
 }
+#endif
 
 static AVStream *get_selected_stream( lsmas_handle_t *h, char **error_message )
 {
@@ -1580,8 +1537,8 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     return output_count;
 }
 
-#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 5
-#error HOE builds require the per-block audio padding dependency patch
+#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 6
+#error HOE builds require the combined audio stream selection patch
 #elif !LSMAS_LSW_VARIANT_HOE && LSMAS_AKARIN_AUDIO_READ_CONTRACT < 4
 #error Akarin builds require the seek-aware audio read contract dependency patch
 #endif
@@ -2432,24 +2389,14 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     opt.vfr2cfr.fps_den   = (uint32_t)vopt_in.fpsden;
 
 #if LSMAS_LSW_VARIANT_HOE
-    /* HOE: AV-open with (stream_index=-1) can leave the parsed index in a state with frame_count=0.
-       For robustness (and to match typical "auto" selection), preselect likely video/audio streams. */
-    if( vopt_in.stream_index < 0 && opt.force_video == 0 )
+    opt.combined_av = 1;
+    if( !opt.force_video )
     {
-        int best_v = -1;
-        if( choose_best_stream_index_utf8( file_path_utf8, AVMEDIA_TYPE_VIDEO, &best_v ) == 0 )
+        int best_v = choose_best_video_stream_index_utf8( file_path_utf8 );
+        if( best_v >= 0 )
         {
             opt.force_video = 1;
             opt.force_video_index = best_v;
-        }
-    }
-    if( aopt_in.stream_index < 0 && opt.force_audio == 0 )
-    {
-        int best_a = -1;
-        if( choose_best_stream_index_utf8( file_path_utf8, AVMEDIA_TYPE_AUDIO, &best_a ) == 0 )
-        {
-            opt.force_audio = 1;
-            opt.force_audio_index = best_a;
         }
     }
 #endif
@@ -2488,15 +2435,9 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
         h->vdhp->frame_count = h->vohp->frame_count;
     if( vopt_in.stream_index < 0 && h->vdhp->stream_index < 0 )
     {
-        int best_v = -1;
-        if( choose_best_stream_index_utf8( file_path_utf8, AVMEDIA_TYPE_VIDEO, &best_v ) == 0 )
+        int best_v = choose_best_video_stream_index_utf8( file_path_utf8 );
+        if( best_v >= 0 )
             h->vdhp->stream_index = best_v;
-    }
-    if( aopt_in.stream_index < 0 && h->adhp->stream_index < 0 )
-    {
-        int best_a = -1;
-        if( choose_best_stream_index_utf8( file_path_utf8, AVMEDIA_TYPE_AUDIO, &best_a ) == 0 )
-            h->adhp->stream_index = best_a;
     }
 #endif
 

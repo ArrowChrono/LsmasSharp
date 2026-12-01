@@ -71,7 +71,56 @@
  #include <libavutil/pixdesc.h>
  #ifdef __cplusplus
  }
-@@ -1734,6 +1735,8 @@
+@@ -1617,6 +1618,27 @@
+     av_freep(&indexer->helpers);
+ }
+ 
++/* Combined opens prefer default disposition, then channel count and sample rate. */
++static int best_audio_stream_index(const AVFormatContext* format_ctx)
++{
++    int best = -1;
++    int64_t best_score = INT64_MIN;
++    for (unsigned i = 0; i < format_ctx->nb_streams; i++) {
++        const AVStream* stream = format_ctx->streams[i];
++        const AVCodecParameters* par = stream->codecpar;
++        if (par->codec_type != AVMEDIA_TYPE_AUDIO)
++            continue;
++        int64_t score = (int64_t)FFMAX(par->ch_layout.nb_channels, 0) * 100000 + FFMAX(par->sample_rate, 0);
++        if (stream->disposition & AV_DISPOSITION_DEFAULT)
++            score += INT64_C(1000000000000);
++        if (score > best_score) {
++            best_score = score;
++            best = stream->index;
++        }
++    }
++    return best;
++}
++
+ static int create_index(lwlibav_file_handler_t* lwhp, lwlibav_video_decode_handler_t* vdhp, lwlibav_video_output_handler_t* vohp,
+     lwlibav_audio_decode_handler_t* adhp, lwlibav_audio_output_handler_t* aohp, AVFormatContext* format_ctx, lwlibav_option_t* opt,
+     progress_indicator_t* indicator, progress_handler_t* php)
+@@ -1682,7 +1704,10 @@
+     lwhp->raw_demuxer = !strcmp(lname, "raw");
+     vdhp->format = format_ctx;
+     adhp->format = format_ctx;
+-    adhp->dv_in_avi = !strcmp(lwhp->format_name, "avi") ? -1 : 0;
++    const int default_audio_stream_index = opt->combined_av ? best_audio_stream_index(format_ctx) : -1;
++    if (adhp->stream_index == -1)
++        adhp->stream_index = default_audio_stream_index;
++    adhp->dv_in_avi = adhp->stream_index < 0 && !strcmp(lwhp->format_name, "avi") ? -1 : 0;
+     int32_t video_index_pos = 0;
+     int32_t audio_index_pos = 0;
+ #ifdef _WIN32
+@@ -1714,7 +1739,7 @@
+         fprintf(index, "<ActiveVideoStreamIndex>%+011d</ActiveVideoStreamIndex>\n", -1);
+         audio_index_pos = ftell(index);
+         fprintf(index, "<ActiveAudioStreamIndex>%+011d</ActiveAudioStreamIndex>\n", adhp->stream_index);
+-        fprintf(index, "<DefaultAudioStreamIndex>%+011d</DefaultAudioStreamIndex>\n", -1);
++        fprintf(index, "<DefaultAudioStreamIndex>%+011d</DefaultAudioStreamIndex>\n", default_audio_stream_index);
+         fprintf(index, "<FillAudioGaps>%d</FillAudioGaps>\n", aohp->fill_audio_gaps);
+     }
+     AVPacket pkt = { 0 };
+@@ -1734,6 +1759,8 @@
      int consistent_repeat_pict = 1;
      int consistent_field_order = 1;
      const int rap_verification = opt->rap_verification;
@@ -80,7 +129,7 @@
      if (indicator->open)
          indicator->open(php);
      /* Start to read frames and write the index file. */
-@@ -1994,6 +1997,10 @@
+@@ -1994,6 +2021,10 @@
              }
              /* Get audio frame_length. */
              int frame_length = get_audio_frame_length(helper, pkt_ctx, &pkt);
@@ -91,7 +140,7 @@
              int gaps = 1;
              int added_gaps = 0;
              while (gaps--) {
-@@ -2012,6 +2019,8 @@
+@@ -2012,6 +2043,8 @@
                          info->sample_number = audio_sample_count;
                          info->extradata_index = extradata_index;
                          info->sample_rate = pkt_ctx->sample_rate;
@@ -100,7 +149,7 @@
                          if (frame_length != -1 && audio_sample_count > helper->delay_count) {
                              const uint32_t audio_frame_number = audio_sample_count - helper->delay_count;
                              audio_info[audio_frame_number].length = frame_length;
-@@ -2032,6 +2041,8 @@
+@@ -2032,6 +2065,8 @@
                                          info->pts = prev_end;
                                          info->dts = prev_info->dts + prev_duration;
                                          info->file_offset = -1;
@@ -109,7 +158,7 @@
                                          print_index(index,
                                              "Index=%d,POS=%" PRId64 ",PTS=%" PRId64 ",DTS=%" PRId64 ",EDI=%d\n"
                                              "Length=%d\n",
-@@ -2082,10 +2093,12 @@
+@@ -2082,10 +2117,12 @@
                  }
              }
              /* Write an audio packet info to the index file. */
@@ -126,15 +175,53 @@
          } else
              stream->discard = AVDISCARD_ALL;
          if (indicator->update) {
-@@ -2398,6 +2411,7 @@
+@@ -2353,7 +2390,8 @@
+     char* file_path = data->input_file_path;
+     size_t file_path_length = strlen(opt->file_path);
+     const char* ext = file_path_length >= 5 ? &opt->file_path[file_path_length - 4] : NULL;
+-    if (ext && !strncmp(ext, ".lwi", strlen(".lwi"))) {
++    const int direct_index = ext && !strcmp(ext, ".lwi");
++    if (direct_index) {
+         FILE* target = lw_fopen(file_path, "rb");
+         if (!target)
+             return -1;
+@@ -2398,11 +2436,24 @@
      lwhp->format_flags = data->format_flags;
      lwhp->raw_demuxer = data->raw_demuxer;
      lwhp->format_name = strdup(data->format_name);
+-    adhp->dv_in_avi = !strcmp(lwhp->format_name, "avi") ? -1 : 0;
 +    int matroska = av_match_name("matroska", lwhp->format_name);
-     adhp->dv_in_avi = !strcmp(lwhp->format_name, "avi") ? -1 : 0;
      int video_present = (data->active_video_stream_index >= 0);
      int audio_present = (data->active_audio_stream_index >= 0);
-@@ -2600,6 +2614,13 @@
+     vdhp->stream_index = opt->force_video ? opt->force_video_index : data->active_video_stream_index;
+-    switch (opt->force_audio_index) {
++    int requested_audio_index = opt->force_audio_index;
++    if (opt->combined_av && requested_audio_index == -1) {
++        if (direct_index && data->default_audio_stream_index >= 0)
++            requested_audio_index = data->default_audio_stream_index;
++        else {
++            /* Media-path opens rank the source. Older direct indexes also need its disposition flags. */
++            AVFormatContext* format_ctx = NULL;
++            if (lavf_open_file(&format_ctx, lwhp->file_path, &adhp->lh) == 0)
++                requested_audio_index = best_audio_stream_index(format_ctx);
++            lavf_close_file(&format_ctx);
++        }
++    }
++    adhp->dv_in_avi = requested_audio_index < 0 && !strcmp(lwhp->format_name, "avi") ? -1 : 0;
++    switch (requested_audio_index) {
+     case -1: {
+         if (data->default_audio_stream_index != data->active_audio_stream_index) {
+ #ifdef _WIN32
+@@ -2415,7 +2466,7 @@
+         adhp->stream_index = data->active_audio_stream_index;
+         break;
+     default:
+-        adhp->stream_index = opt->force_audio_index;
++        adhp->stream_index = requested_audio_index;
+         break;
+     }
+     uint32_t video_info_count = 1 << 16;
+@@ -2600,6 +2651,13 @@
                      info->sample_number = audio_sample_count;
                      info->extradata_index = entry->edi;
                      info->sample_rate = sample_rate;
@@ -148,6 +235,45 @@
                  } else
                      for (uint32_t i = 1; i <= adhp->exh.delay_count; i++) {
                          uint32_t audio_frame_number = audio_sample_count - adhp->exh.delay_count + i;
+@@ -2632,7 +2690,7 @@
+     if (video_present && opt->force_video && opt->force_video_index != -1
+         && (video_sample_count == 0 || vdhp->initial_pix_fmt == AV_PIX_FMT_NONE || vdhp->initial_width == 0 || vdhp->initial_height == 0))
+         goto fail_parsing; /* Need to re-create the index file. */
+-    if (audio_present && opt->force_audio && opt->force_audio_index != -1 && (audio_sample_count == 0 || audio_duration == 0))
++    if (audio_present && requested_audio_index >= 0 && (audio_sample_count == 0 || audio_duration == 0))
+         goto fail_parsing; /* Need to re-create the index file. */
+     /* Parse stream durations. */
+ 
+@@ -2759,7 +2817,7 @@
+     }
+     int video_index_changed = (vdhp->stream_index != data->active_video_stream_index);
+     int audio_index_changed = (adhp->stream_index != data->active_audio_stream_index);
+-    if (index) {
++    if (index && (opt->force_video || opt->force_audio)) {
+         if (video_index_changed && data->active_video_stream_index_pos != -1) {
+             fflush(index);
+             if (fseek(index, data->active_video_stream_index_pos, SEEK_SET) == 0) {
+@@ -2798,7 +2856,9 @@
+     lwlibav_audio_decode_handler_t* adhp, lwlibav_audio_output_handler_t* aohp, lwlibav_option_t* opt, FILE* index)
+ {
+     rewind(index);
+-    lwindex_data_t* data = lwindex_parse(index, (opt->force_audio_index == -2) || opt->av_sync, opt->force_audio_index != -2);
++    const int include_audio = opt->force_audio_index != -2;
++    const int include_video = opt->combined_av || !include_audio || opt->av_sync;
++    lwindex_data_t* data = lwindex_parse(index, include_video, include_audio);
+     if (!data) {
+         return -1;
+     }
+--- a/common/lwindex.h
++++ b/common/lwindex.h
+@@ -52,6 +52,7 @@
+     const char* cache_dir;
+     int threads;
+     int av_sync;
++    int combined_av;
+     int no_create_index;
+     const char* index_file_path;
+     int force_video;
 --- a/common/lwindex_parser.c
 +++ b/common/lwindex_parser.c
 @@ -691,7 +691,11 @@
@@ -490,7 +616,7 @@
  
  #ifndef LWLIBAV_AUDIO_INTERNAL_H
  #define LWLIBAV_AUDIO_INTERNAL_H
-+#define LSMAS_HOE_AUDIO_READ_CONTRACT 5
++#define LSMAS_HOE_AUDIO_READ_CONTRACT 6
  
  #include "lwlibav_dec.h"
  
