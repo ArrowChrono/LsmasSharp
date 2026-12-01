@@ -8,7 +8,7 @@ cd "$work"
 mkdir prefix
 prefix="$work/prefix"
 export CC=clang CXX=clang++ CC_FOR_BUILD=clang CXX_FOR_BUILD=clang++
-target=x86_64-w64-mingw32
+target=${C_TARGET:?}
 cat > cross.ini <<EOF
 [binaries]
 c = ['clang', '--target=$target']

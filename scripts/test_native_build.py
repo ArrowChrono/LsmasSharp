@@ -64,10 +64,22 @@ class NativeBuildTests(unittest.TestCase):
     def test_ci_exports_distinct_cache_keys_and_pinned_toolchain(self):
         lines = subprocess.check_output([build.sys.executable, build.__file__, "--github-env"], text=True)
         env = dict(line.split("=", 1) for line in lines.splitlines())
-        self.assertEqual("23.1.6.1", env.get("XCLANG_VERSION"))
-        self.assertEqual("x86_64-pc-windows-gnullvm", env.get("RUST_TARGET"))
+        self.assertEqual(common.XCLANG_VERSION, env["XCLANG_VERSION"])
+        self.assertEqual(common.build_key(build.toolchain_inputs()), env["NATIVE_TOOLCHAIN_KEY"])
+        self.assertRegex(env["XCLANG_VERSION"], r"^\d+\.\d+\.\d+\.\d+$")
+        self.assertEqual(env["XCLANG_VERSION"].rsplit(".", 1)[0], env["LLVM_VERSION"])
+        self.assertEqual("x86_64-w64-mingw32", env["C_TARGET"])
+        self.assertEqual("x86_64-pc-windows-gnullvm", env["RUST_TARGET"])
         self.assertNotEqual(env["FFMPEG_BUILD_KEY"], env["LIBDOVI_BUILD_KEY"])
         self.assertNotEqual(env["FFMPEG_PREFIX"], env["LIBDOVI_PREFIX"])
+
+    def test_toolchain_cache_tracks_tools_independently_of_native_sources(self):
+        original = common.build_key(build.toolchain_inputs())
+        for pin in ("XCLANG_VERSION", "XCLANG_SHA256", "RUST_VERSION", "RUST_TARGET", "CARGO_C_VERSION", "CARGO_C_SHA256"):
+            with self.subTest(pin=pin), mock.patch.dict(build.PINS, {pin: "changed"}):
+                self.assertNotEqual(original, common.build_key(build.toolchain_inputs()))
+        with mock.patch.dict(build.PINS, {"LIBDOVI_SHA256": "new source", "DAV1D_VERSION": "new source"}):
+            self.assertEqual(original, common.build_key(build.toolchain_inputs()))
 
     def test_matching_stamp_accepts_archives_and_writes_decoder_contract(self):
         common.write_prefix_stamp(self.prefix, self.inputs)
@@ -168,12 +180,14 @@ class NativeBuildTests(unittest.TestCase):
             self.assertNotEqual(ffmpeg_key, common.build_key(build.ffmpeg_inputs()))
             self.assertEqual(original_dovi, build.dovi_inputs())
             for pin in ("XCLANG_VERSION", "XCLANG_SHA256", "RUST_VERSION", "RUST_TARGET", "LIBDOVI_SHA256",
-                        "CARGO_C_VERSION", "CARGO_C_SHA256", "LIBDOVI_LOCK_SHA256", "DAV1D_SHA256", "ZLIB_SHA256"):
+                        "CARGO_C_VERSION", "CARGO_C_SHA256", "LIBDOVI_LOCK_SHA256", "DAV1D_SHA256", "ZLIB_SHA256",
+                        "C_TARGET", "LLVM_VERSION"):
                 with self.subTest(pin=pin):
                     before = build.ffmpeg_inputs()
                     with mock.patch.dict(build.PINS, {pin: "different"}):
-                        self.assertEqual(before != build.ffmpeg_inputs(), pin.startswith(("XCLANG_", "DAV1D_", "ZLIB_")))
-                        self.assertEqual(original_dovi != build.dovi_inputs(), not pin.startswith(("DAV1D_", "ZLIB_")))
+                        c_only = pin == "C_TARGET" or pin.startswith(("DAV1D_", "ZLIB_"))
+                        self.assertEqual(before != build.ffmpeg_inputs(), c_only or pin.startswith(("XCLANG_", "LLVM_")))
+                        self.assertEqual(original_dovi != build.dovi_inputs(), not c_only)
 
     def test_dovi_cache_verifies_library_header_and_license_before_reuse(self):
         prefix = self.root / "build-deps/libdovi"

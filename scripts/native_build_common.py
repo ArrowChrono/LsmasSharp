@@ -6,8 +6,12 @@ import pathlib
 import subprocess
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# xclang tags have the form <LLVM version>.<distribution revision>.
+XCLANG_VERSION = "23.1.6.1"
 PINS = {
-    "XCLANG_VERSION": "23.1.6.1",
+    "XCLANG_VERSION": XCLANG_VERSION,
+    "LLVM_VERSION": XCLANG_VERSION.rsplit(".", 1)[0],
+    "C_TARGET": "x86_64-w64-mingw32",
     "XCLANG_SHA256": "6d46d5fc5b56c88f2529d7318f886b3dfa790e384a8ec42dfbc33d58af10eb7e",
     "DAV1D_VERSION": "1.5.3",
     "DAV1D_SHA256": "cbe212b02faf8c6eed5b6d55ef8a6e363aaab83f15112e960701a9c3df813686",

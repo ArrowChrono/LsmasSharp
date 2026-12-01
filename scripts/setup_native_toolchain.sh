@@ -5,18 +5,13 @@ die() { echo "$*" >&2; exit 1; }
 [[ $# == 1 && -n $1 ]] || die "Usage: bash $0 INSTALL_DIR"
 [[ $(uname -sm) == 'Linux x86_64' ]] || die 'The toolchain requires Linux x86_64.'
 
-pins=(XCLANG_VERSION XCLANG_SHA256 RUST_VERSION RUST_TARGET CARGO_C_VERSION CARGO_C_SHA256)
-defaults=
-for pin in "${pins[@]}"; do
-    if [[ -z ${!pin:-} ]]; then
-        if [[ -z $defaults ]]; then
-            defaults=$(python3 -B "$(dirname -- "$0")/build_akarin_native.py" --github-env)
-        fi
-        value=$(sed -n "s/^$pin=//p" <<< "$defaults")
-        [[ -n $value ]] || die "Missing $pin in the build recipe."
-        printf -v "$pin" '%s' "$value"
-    fi
-done
+recipe=$(python3 -B "$(dirname -- "$0")/build_akarin_native.py" --github-env)
+while IFS='=' read -r name value; do
+    case "$name" in
+        XCLANG_VERSION|XCLANG_SHA256|RUST_VERSION|RUST_TARGET|CARGO_C_VERSION|CARGO_C_SHA256)
+            printf -v "$name" '%s' "$value" ;;
+    esac
+done <<< "$recipe"
 
 rustup=$(type -P rustup || printf '%s\n' "$HOME/.cargo/bin/rustup")
 [[ -x $rustup ]] || die 'Install rustup before running this script.'
@@ -35,18 +30,22 @@ if [[ ! -f $install_dir/.lsmas-native-toolchain ]]; then
 fi
 work=$(mktemp -d -- "$install_dir/.setup.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-mkdir -p -- "$install_dir/packages"
+mkdir -p -- "$install_dir/packages" "$install_dir/downloads"
 
 install_archive() {
     local package=$1 sha=$2 url=$3 strip=$4
     [[ $sha =~ ^[0-9a-f]{64}$ ]] || die "Invalid SHA-256 for $package."
     local dest="$install_dir/packages/$package-$sha"
     [[ ! -d $dest ]] || return 0
-    curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 900 \
-        --output "$work/archive" "$url"
-    (cd -- "$work" && printf '%s  archive\n' "$sha" | sha256sum --check)
+    local archive="$install_dir/downloads/$package-$sha"
+    if [[ ! -f $archive ]] || ! printf '%s  %s\n' "$sha" "$archive" | sha256sum --check --status; then
+        curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 900 \
+            --output "$work/archive" "$url"
+        (cd -- "$work" && printf '%s  archive\n' "$sha" | sha256sum --check)
+        mv -T -- "$work/archive" "$archive"
+    fi
     mkdir -- "$work/unpacked"
-    tar -xf "$work/archive" --strip-components="$strip" -C "$work/unpacked"
+    tar -xf "$archive" --strip-components="$strip" -C "$work/unpacked"
     mv -T -- "$work/unpacked" "$dest"
 }
 

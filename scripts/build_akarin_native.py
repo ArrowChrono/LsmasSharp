@@ -79,13 +79,19 @@ def prepare_source(directory, repo, ref, private):
     run("git", "-C", private, "-c", "core.autocrlf=false", "apply", OBSERVER_PATCH, AUDIO_PATCH)
 
 
+def toolchain_inputs():
+    names = ("XCLANG_VERSION", "XCLANG_SHA256", "RUST_VERSION", "RUST_TARGET", "CARGO_C_VERSION", "CARGO_C_SHA256")
+    return {name: PINS[name] for name in names}
+
+
 def compiler_inputs():
     return dict(xclang_version=PINS["XCLANG_VERSION"], xclang_sha256=PINS["XCLANG_SHA256"],
-                tool_driver_sha256=text_sha256(ROOT / TOOL_DRIVER))
+                llvm_version=PINS["LLVM_VERSION"], tool_driver_sha256=text_sha256(ROOT / TOOL_DRIVER))
 
 
 def ffmpeg_inputs():
-    return dict(**compiler_inputs(), ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
+    return dict(**compiler_inputs(), c_target=PINS["C_TARGET"], ffmpeg_commit=FFMPEG_COMMIT,
+                ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
                 ffmpeg_seek_patch_sha256=text_sha256(SEEK_PATCH), build_script_sha256=text_sha256(ROOT / FFMPEG_SCRIPT),
                 dav1d_version=PINS["DAV1D_VERSION"], dav1d_sha256=PINS["DAV1D_SHA256"],
                 zlib_version=PINS["ZLIB_VERSION"], zlib_sha256=PINS["ZLIB_SHA256"])
@@ -234,7 +240,7 @@ def build_native(args, prefix, dovi):
         shutil.copy2(dovi / DOVI_LICENSE, stage / "libdovi-LICENSE.txt")
         dovi_recipe = dovi_inputs()
         manifest = dict(variant="akarinvs", lsmasnative_version=version, lsmasnative_git_head=head, zig_version="unused",
-                        ffmpeg_repo=FFMPEG_REPO, ffmpeg_ref="lsmas",
+                        c_target=PINS["C_TARGET"], ffmpeg_repo=FFMPEG_REPO, ffmpeg_ref="lsmas",
                         ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
                         ffmpeg_seek_patch_sha256=text_sha256(SEEK_PATCH), ffmpeg_build_key=build_key(ffmpeg_inputs()),
                         lsmashworks_repo=args.lsmas_works_repo, lsmashworks_ref=args.lsmas_works_ref_label,
@@ -300,7 +306,8 @@ def main():
     mode.add_argument("--rebuild-ffmpeg", action="store_true")
     args = parser.parse_args()
     if args.github_env:
-        env = dict(**PINS, FFMPEG_COMMIT=FFMPEG_COMMIT, FFMPEG_BUILD_KEY=build_key(ffmpeg_inputs()),
+        env = dict(**PINS, NATIVE_TOOLCHAIN_KEY=build_key(toolchain_inputs()),
+                   FFMPEG_COMMIT=FFMPEG_COMMIT, FFMPEG_BUILD_KEY=build_key(ffmpeg_inputs()),
                    FFMPEG_PREFIX=FFMPEG_PREFIX, LIBDOVI_BUILD_KEY=build_key(dovi_inputs()), LIBDOVI_PREFIX=DOVI_PREFIX)
         for key, value in env.items():
             print(f"{key}={value}")

@@ -4,7 +4,7 @@ native=$1 common=$2 ffmpeg=$3 dovi=$4 version_header=$5 out=$6 config=$7 jobs=$8
 work=$(mktemp -d -t lsmas-link.XXXXXXXX)
 trap 'rm -rf -- "$work"' EXIT
 cd "$work"
-cc=(clang --target=x86_64-w64-mingw32)
+cc=(clang "--target=${C_TARGET:?}")
 flags=(-g -gcodeview -ffunction-sections -fdata-sections -D_FILE_OFFSET_BITS=64 -D_CRT_SECURE_NO_WARNINGS=
     -DLSMAS_NATIVE_EXPORTS=1 -DXXH_INLINE_ALL -Wno-deprecated-declarations
     -I"$native" -I"$ffmpeg/include" -I"$common" -I"$dovi/include" -include "$version_header")

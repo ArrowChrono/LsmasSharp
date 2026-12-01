@@ -23,6 +23,7 @@ jobs:
     timeout-minutes: 360
     env:
       OUT_DIR: artifacts/native/win-x64-akarinvs
+      SAVE_CACHES: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
     outputs:
       archive: ${{ steps.verify.outputs.archive }}
@@ -30,7 +31,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -40,20 +41,31 @@ jobs:
       - name: Read pinned build inputs
         run: python3 scripts/build_akarin_native.py --github-env >> "$GITHUB_ENV"
 
+      - name: Restore pinned tool downloads and Rust toolchain
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &tool-cache-paths |
+            ${{ runner.temp }}/lsmas-toolchain/downloads
+            ${{ runner.temp }}/lsmas-toolchain/rustup/toolchains
+          key: native-tools-${{ runner.os }}-${{ runner.arch }}-${{ env.NATIVE_TOOLCHAIN_KEY }}
+
       - name: Prepare xclang, Rust and native build tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends meson ninja-build nasm pkgconf llvm
           bash scripts/setup_native_toolchain.sh "$RUNNER_TEMP/lsmas-toolchain"
 
-      - name: Cache FFmpeg, dav1d and zlib
-        uses: actions/cache@v6
+      - name: Restore FFmpeg, dav1d and zlib
+        id: ffmpeg
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.FFMPEG_PREFIX }}
           key: ffmpeg-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_BUILD_KEY }}
 
-      - name: Cache source-built libdovi
-        uses: actions/cache@v6
+      - name: Restore source-built libdovi
+        id: libdovi
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.LIBDOVI_PREFIX }}
           key: libdovi-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBDOVI_BUILD_KEY }}
@@ -101,8 +113,29 @@ jobs:
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Save pinned tool downloads and Rust toolchain
+        if: env.SAVE_CACHES == 'true' && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *tool-cache-paths
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+
+      - name: Save FFmpeg, dav1d and zlib
+        if: env.SAVE_CACHES == 'true' && steps.ffmpeg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.FFMPEG_PREFIX }}
+          key: ${{ steps.ffmpeg.outputs.cache-primary-key }}
+
+      - name: Save source-built libdovi
+        if: env.SAVE_CACHES == 'true' && steps.libdovi.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.LIBDOVI_PREFIX }}
+          key: ${{ steps.libdovi.outputs.cache-primary-key }}
+
       - name: Upload lsmasnative artifact
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lsmasnative-win64-akarinvs
           path: |
@@ -115,7 +148,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload checksum-named release ZIP
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ env.OUT_DIR }}/${{ steps.verify.outputs.archive }}
           archive: false
@@ -131,11 +164,11 @@ jobs:
       RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
       OUT_DIR: artifacts/native/win-x64-akarinvs
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.archive }}
           path: artifacts/release
@@ -146,7 +179,16 @@ jobs:
           if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:RELEASE_SHA256) { throw 'Release ZIP checksum mismatch' }
           Expand-Archive -LiteralPath $zip -DestinationPath $env:OUT_DIR
       - name: Install media fixture tools
-        run: choco install ffmpeg --no-progress -y
+        run: |
+          $version = '9.1'
+          $name = "ffmpeg-$version-essentials_build"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          curl.exe -fsSL --retry 3 "https://github.com/GyanD/codexffmpeg/releases/download/$version/$name.zip" -o $zip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'FFmpeg tools checksum mismatch' }
+          tar.exe -xf $zip -C $env:RUNNER_TEMP "$name/bin/ffmpeg.exe" "$name/bin/ffprobe.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Join-Path $env:RUNNER_TEMP "$name/bin") >> $env:GITHUB_PATH
       - name: Check decoded lengths, index reuse and seeks
         run: python scripts/test_native_audio_reads.py --native-library "$env:OUT_DIR/lsmasnative.dll"
       - name: Check repeat and CFR timestamps
