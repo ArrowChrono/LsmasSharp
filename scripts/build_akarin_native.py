@@ -144,6 +144,7 @@ def main():
     parser.add_argument("--lsmas-works-ref", default=LSW_COMMIT)
     parser.add_argument("--lsmas-works-ref-label", default="master")
     parser.add_argument("--ffmpeg-prefix", default=FFMPEG_PREFIX)
+    parser.add_argument("--ffmpeg-only", action="store_true", help="Prepare the Akarin FFmpeg prefix and exit")
     parser.add_argument("--out-dir", default="artifacts/native/win-x64")
     parser.add_argument("--zig", default="zig")
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
@@ -159,9 +160,10 @@ def main():
         print(f"FFMPEG_BUILD_KEY={build_key(ffmpeg_inputs())}")
         print(f"FFMPEG_PREFIX={FFMPEG_PREFIX}")
         return
-    zig = shutil.which(args.zig)
-    if not zig or subprocess.check_output([zig, "version"], text=True).strip() != VERSIONS["zig_version"]:
-        parser.error(f"Use Zig {VERSIONS['zig_version']} on PATH or pass --zig")
+    if not args.ffmpeg_only:
+        zig = shutil.which(args.zig)
+        if not zig or subprocess.check_output([zig, "version"], text=True).strip() != VERSIONS["zig_version"]:
+            parser.error(f"Use Zig {VERSIONS['zig_version']} on PATH or pass --zig")
     prefix = (ROOT / args.ffmpeg_prefix).resolve()
     if args.rebuild_ffmpeg:
         build_ffmpeg(prefix, args.jobs)
@@ -173,6 +175,9 @@ def main():
                 raise
             print(f"Building FFmpeg: {error}", flush=True)
             build_ffmpeg(prefix, args.jobs)
+    if args.ffmpeg_only:
+        print(f"FFmpeg prefix ready at {prefix}")
+        return
 
     deps = ROOT / "build-deps"
     dovi = prepare_libdovi(deps)

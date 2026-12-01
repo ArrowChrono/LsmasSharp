@@ -88,11 +88,12 @@ class NativeBuildTests(unittest.TestCase):
         self.assertEqual("previous build", marker.read_text())
         self.assertFalse((prefix / "include/lsmas_ffmpeg_contract.h").exists())
 
-    def test_ffmpeg_build_stamps_and_publishes_the_patched_libraries(self):
+    def test_ffmpeg_only_builds_and_reuses_a_patched_prefix_without_zig(self):
         prefix = self.root / "build-deps/ffmpeg"
 
         def build_libraries(*command):
             self.assertFalse(prefix.exists())
+            self.assertEqual(2, command[-5])
             self.assertEqual(build.FFMPEG_COMMIT, command[-3])
             self.assertEqual(str(build.FFMPEG_PATCH), command[-1])
             stage = pathlib.Path(command[-2])
@@ -104,9 +105,14 @@ class NativeBuildTests(unittest.TestCase):
             for name in ("dav1d", "zlib"):
                 (stage / f"{name}-version.txt").write_text(build.VERSIONS[f"{name}_version"])
 
-        with mock.patch.object(build.sys, "platform", "linux"), mock.patch.object(build, "run", side_effect=build_libraries):
-            build.build_ffmpeg(prefix, 2)
-        common.verify_prefix(prefix, build.ffmpeg_inputs())
+        argv = ["build_akarin_native.py", "--ffmpeg-only", "--ffmpeg-prefix", str(prefix),
+                "--jobs", "2", "--zig", "unavailable-zig"]
+        with (mock.patch.object(build.sys, "platform", "linux"), mock.patch.object(build.sys, "argv", argv),
+              mock.patch.object(build, "run", side_effect=build_libraries) as recipe):
+            build.main()
+            common.verify_prefix(prefix, build.ffmpeg_inputs())
+            build.main()
+            recipe.assert_called_once()
 
     def test_cache_key_tracks_only_the_pinned_ffmpeg_build_inputs(self):
         patch = self.root / "mov.patch"

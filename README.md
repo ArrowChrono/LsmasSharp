@@ -49,6 +49,20 @@ Install the Zig version pinned in `scripts/native_build_common.py`, Python 3.10+
 Git and a tar with zstd support. On Windows the FFmpeg build uses Ubuntu in WSL.
 The Windows entry `scripts/build_win64.ps1` also builds the managed solution.
 
+To prepare FFmpeg and link the DLL in separate steps, run these commands from the repository root.
+
+```powershell
+$prefix = "build-deps/ffmpeg-akarin"
+./scripts/build_ffmpeg_lsmas_win64_local_mingw_static_wsl.ps1 -OutputDir $prefix
+./scripts/build_lsmasnative_win64_zig.ps1 -FfmpegPrefix $prefix -Release
+```
+
+The WSL entry uses `--ffmpeg-only` to build or reuse a verified prefix under `build-deps/` or
+`artifacts/`. Use `-Clean` to force a rebuild and `-Jobs` to set build parallelism. The pinned
+recipe replaces the old `-FfmpegRepo`, `-FfmpegRef`, `-LsMashRepo` and `-LsMashRef` options.
+Only the second step requires Zig. On Linux, pass `--ffmpeg-only` to the Python build, then run
+`bash scripts/build_lsmasnative_win64_zig.sh --ffmpeg-prefix PATH --release` with the same prefix.
+
 The build pins Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`, applies the index
 observer and audio patches, and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
 before static linking. Local dependencies live under `build-deps/`. Use
