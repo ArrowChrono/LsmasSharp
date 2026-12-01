@@ -37,9 +37,10 @@ samples. Middle seeks and sequential reads retain their usual decoder path.
 
 The build applies its FFmpeg and L-SMASH-Works patches to private source copies.
 The native library keeps coded frame lengths in the on-disk index and applies gapless
-metadata when opening it. For Ogg Vorbis, the first packet after each seek
-primes the overlap window. The final page's granule position sets the end
-of the decoded PCM.
+metadata when opening it. For Vorbis in Ogg and Matroska/WebM, the first
+packet at open or after a seek primes the decoder's overlap window and emits
+no PCM. Ogg uses the final page's granule position to locate the end of the
+PCM. Matroska applies any discard padding on the final block.
 The native library exposes API 1.1.0.
 Use the native release, Git revision and build manifest to identify the audio fixes.
 

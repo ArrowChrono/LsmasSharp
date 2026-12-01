@@ -1396,8 +1396,8 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     return output_count;
 }
 
-#if LSMAS_AKARIN_AUDIO_READ_CONTRACT < 4
-#error Akarin builds require the seek-aware audio read contract dependency patch
+#if LSMAS_AKARIN_AUDIO_READ_CONTRACT < 5
+#error Akarin builds require the Vorbis overlap accounting dependency patch
 #endif
 
 /* A millisecond tick cannot distinguish a complete 2.5 ms Opus frame from a
@@ -1540,7 +1540,7 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
 {
     lwlibav_audio_decode_handler_t *adhp = h->adhp;
     int ogg = !strcmp( adhp->format->iformat->name, "ogg" );
-    int vorbis = ogg && adhp->ctx->codec_id == AV_CODEC_ID_VORBIS;
+    int vorbis = lwlibav_audio_uses_vorbis_overlap( adhp->ctx->codec_id, adhp->format->iformat );
     audio_frame_info_t *last = &adhp->frame_list[adhp->frame_count];
     int last_coded_length = last->length;
     int64_t indexed_padding[2] = { -1, -1 };   /* head and tail, or probe the boundary packet */
@@ -1563,7 +1563,7 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
             frame->length -= (int)padding;
         }
     }
-    for( int tail = vorbis ? 1 : 0; tail < 2; ++tail )
+    for( int tail = ogg && vorbis ? 1 : 0; tail < 2; ++tail )
     {
         uint32_t number = tail ? adhp->frame_count : 1;
         audio_frame_info_t *target = &adhp->frame_list[number];
@@ -1576,12 +1576,13 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
             if( duration < 0 )
                 return -1;
             skip = target->length - (int)duration;
-            /* The first Vorbis packet only primes the decoder's overlap window. */
-            if( vorbis )
-                adhp->frame_list[1].length = 0;
         }
         else if( read_audio_boundary_padding( adhp, target, tail, last_coded_length, &skip ) < 0 )
             return -1;
+        /* Ogg granule accounting needs the coded first length. Once probed,
+         * the overlap-only packet contributes no PCM to the boundary trims. */
+        if( vorbis )
+            adhp->frame_list[1].length = 0;
         if( !tail )
             adhp->initial_padding = skip;
         for( uint32_t i = number; skip && i >= 1 && i <= adhp->frame_count; tail ? --i : ++i )

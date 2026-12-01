@@ -516,6 +516,41 @@ class NativeAudioReadTests(unittest.TestCase):
             if before is not None:
                 self.assertEqual(before, index.stat().st_mtime_ns)
 
+    def test_matroska_vorbis_reads_match_decoded_windows(self):
+        mka = self.directory / "vorbis-full-block.mka"
+        ogg = self.directory / "vorbis-partial-block.ogg"
+        webm = self.directory / "vorbis-partial-block.webm"
+        # The MKA ends on a block boundary. Remuxing the Ogg carries an explicit
+        # final DiscardPadding into WebM even with older FFmpeg muxers.
+        for path, samples in [(mka, 48704), (ogg, 48624)]:
+            subprocess.run([ARGS.ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                            f"sine=frequency=997:sample_rate=48000,atrim=end_sample={samples}",
+                            "-c:a", "libvorbis", str(path)], check=True, timeout=10)
+        subprocess.run([ARGS.ffmpeg, "-v", "error", "-i", str(ogg), "-c:a", "copy", str(webm)],
+                       check=True, timeout=10)
+
+        for media in (mka, webm):
+            pcm = self.ffmpeg_samples(media, 48000)
+            count = len(pcm)
+            if media == webm:
+                untrimmed = self.ffmpeg_samples(media, 48000, input_args=("-flags2", "+skip_manual"))
+                self.assertLess(count, len(untrimmed), "WebM fixture must carry a tail trim")
+            with self.opened(media) as (handle, _):
+                sequential = self.checked_samples(handle, 0, count)
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(pcm, sequential)), 1)
+            index = media.with_suffix(".lwi")
+            for cached in (False, True):
+                before = index.stat().st_mtime_ns if cached else None
+                with self.opened(media, cachefile=index) as (handle, info):
+                    with self.subTest(media=media.name, cached=cached, check="length"):
+                        self.assertEqual((count, 0, count), (info.decoded_samples, info.delay_samples, info.total_samples))
+                    for start, length in [(count // 2, 800), (0, info.total_samples), (count - 137, 137), (1, 197)]:
+                        with self.subTest(media=media.name, cached=cached, start=start):
+                            actual = self.checked_samples(handle, start, length)
+                            self.assert_samples_equal(sequential[start:start + length], actual)
+                if cached:
+                    self.assertEqual(before, index.stat().st_mtime_ns)
+
     def test_ogg_vorbis_reads_match_decoded_windows(self):
         for samples, page_duration in [(48624, None), (48624, 60000), (149616, None),
                                        (1, None), (128, None), (129, None), (144, None), (704, None)]:
