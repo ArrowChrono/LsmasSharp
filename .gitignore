@@ -25,3 +25,4 @@ zig-out/
 
 **/*.lscache
 *.pyc
+/.alta
