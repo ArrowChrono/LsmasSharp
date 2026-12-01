@@ -199,7 +199,8 @@ class NativeRepeatPtsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             pictures = self.repeated_pictures(8)
             program_stream = self.mux_video_and_audio(pictures, "vob")
-            duplicate_pts = self.mux_video_and_audio(pictures, "matroska", "-live", "1",
+            # Pin the nominal Matroska rate separately from the duplicate PTS. FFmpeg muxer defaults vary.
+            duplicate_pts = self.mux_video_and_audio(pictures, "matroska", "-live", "1", "-r:v", "55/2",
                                                      "-bsf:v", "setts=ts=0:time_base=1/1000")
             # Outputs of Akarin's LWLibavSource on the same fixtures with repeat=1 and fpsnum=25.
             for name, data, repeated_count, akarin_output in (

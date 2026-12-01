@@ -1,7 +1,8 @@
-"""Build the Akarin Windows x64 DLL on Windows (WSL for FFmpeg) or Linux."""
+"""Build the Akarin Windows x64 DLL with xclang/LLD on Linux or Windows/WSL."""
 
 import argparse
-import filecmp
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -14,48 +15,52 @@ import zipfile
 # The embeddable Windows Python does not put the script directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from native_build_common import (
-    FFMPEG_SCRIPT, ROOT, VERSIONS, build_key, git, output_path, run, sha256,
-    text_sha256, verify_prefix, write_prefix_stamp,
+    FFMPEG_SCRIPT, PINS, ROOT, build_key, git, output_path, run, sha256, text_sha256,
+    verify_prefix, write_prefix_stamp,
 )
 
 LSW_REPO = "https://github.com/AkarinVS/L-SMASH-Works.git"
 LSW_COMMIT = "024ac718bca701e9175f663cbfd6589fc0c27fdb"
 FFMPEG_REPO = "https://github.com/AkarinVS/FFmpeg"
 FFMPEG_COMMIT = "7cb67626773e3a7fae6520fb9a853d6bd905f7a6"
-FFMPEG_PREFIX = "build-deps/ffmpeg-lsmas-win64-local-mingw-static"
-FFMPEG_PATCH = ROOT / "src/LsmasNative/patches/akarin-ffmpeg-mov-audio-end.patch"
-AUDIO_PATCH = ROOT / "src/LsmasNative/patches/akarin-audio-read-contract.patch"
-OBSERVER_PATCH = ROOT / "src/LsmasNative/patches/akarin-index-observer.patch"
-DOVI_PACKAGE = "mingw-w64-x86_64-libdovi-3.4.0-1-any.pkg.tar.zst"
-DOVI_URL = f"https://repo.msys2.org/mingw/mingw64/{DOVI_PACKAGE}"
-DOVI_SHA256 = "371c8c7474c15d99b011e193d0413788a5d52098a3aee258c3977b78c5dda056"
+FFMPEG_PREFIX = "build-deps/ffmpeg-akarin-xclang-win64"
+DOVI_PREFIX = "build-deps/libdovi-akarin-xclang-win64"
+PATCHES = ROOT / "src/LsmasNative/patches"
+FFMPEG_PATCH = PATCHES / "akarin-ffmpeg-mov-audio-end.patch"
+SEEK_PATCH = PATCHES / "akarin-ffmpeg-seek-init.patch"
+AUDIO_PATCH = PATCHES / "akarin-audio-read-contract.patch"
+OBSERVER_PATCH = PATCHES / "akarin-index-observer.patch"
+DOVI_SCRIPT = "scripts/build_libdovi.sh"
+DOVI_ARCHIVE = f"libdovi-{PINS['LIBDOVI_VERSION']}.tar.gz"
+DOVI_URL = f"https://codeload.github.com/quietvoid/dovi_tool/tar.gz/refs/tags/libdovi-{PINS['LIBDOVI_VERSION']}"
+TOOL_DRIVER = "scripts/run_native_tool.sh"
+DOVI_MARKER = "lsmas-libdovi.json"
 DOVI_LICENSE = "share/licenses/libdovi/LICENSE"
+DOVI_FILES = ("lib/libdovi.a", "include/libdovi/rpu_parser.h", DOVI_LICENSE)
+DWARF = ".debug/lsmasnative.dll.debug"
+RELEASE_FILES = ("lsmasnative.dll", "lsmasnative.pdb", "build-manifest.txt", "libdovi-LICENSE.txt", DWARF)
 
 
-def prepare_libdovi(deps):
-    cache = deps / "package-cache"
+def source_archive(filename, url, digest):
+    cache = ROOT / "build-deps/package-cache"
     cache.mkdir(parents=True, exist_ok=True)
-    archive = cache / DOVI_PACKAGE
-    prefix = deps / "libdovi-3.4.0-win64"
-    members = ("include/libdovi/rpu_parser.h", "lib/libdovi.a", DOVI_LICENSE)
+    archive = cache / filename
+    if archive.is_file():
+        if sha256(archive) != digest:
+            raise ValueError(f"SHA-256 mismatch for {archive}; expected {digest}")
+        return archive
     with tempfile.TemporaryDirectory(dir=cache) as work:
-        stage = Path(work)
-        package = archive
-        if not archive.is_file():
-            package = stage / DOVI_PACKAGE
-            with urllib.request.urlopen(DOVI_URL, timeout=90) as response, package.open("wb") as output:
-                shutil.copyfileobj(response, output)
-        if sha256(package) != DOVI_SHA256:
-            raise ValueError(f"SHA-256 mismatch for {package}; expected {DOVI_SHA256}")
-        if package != archive:
-            package.replace(archive)
-        run("tar", "-xf", archive, "-C", stage, *(f"mingw64/{name}" for name in members))
-        for name in members:
-            src, dest = stage / "mingw64" / name, prefix / name
-            if not dest.is_file() or not filecmp.cmp(src, dest, shallow=False):
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                src.replace(dest)
-    return prefix
+        download = Path(work) / filename
+        with urllib.request.urlopen(url, timeout=90) as response, download.open("wb") as output:
+            shutil.copyfileobj(response, output)
+        if sha256(download) != digest:
+            raise ValueError(f"SHA-256 mismatch for {url}; expected {digest}")
+        download.replace(archive)
+    return archive
+
+
+def run_tool(script, *args):
+    run("env", *(f"{key}={value}" for key, value in PINS.items()), "bash", ROOT / TOOL_DRIVER, ROOT / script, *args)
 
 
 def prepare_source(directory, repo, ref, private):
@@ -74,67 +79,206 @@ def prepare_source(directory, repo, ref, private):
     run("git", "-C", private, "-c", "core.autocrlf=false", "apply", OBSERVER_PATCH, AUDIO_PATCH)
 
 
+def compiler_inputs():
+    return dict(xclang_version=PINS["XCLANG_VERSION"], xclang_sha256=PINS["XCLANG_SHA256"],
+                tool_driver_sha256=text_sha256(ROOT / TOOL_DRIVER))
+
+
 def ffmpeg_inputs():
-    return dict(ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
-                build_script_sha256=text_sha256(ROOT / FFMPEG_SCRIPT),
-                dav1d_version=VERSIONS["dav1d_version"], zlib_version=VERSIONS["zlib_version"])
+    return dict(**compiler_inputs(), ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
+                ffmpeg_seek_patch_sha256=text_sha256(SEEK_PATCH), build_script_sha256=text_sha256(ROOT / FFMPEG_SCRIPT),
+                dav1d_version=PINS["DAV1D_VERSION"], dav1d_sha256=PINS["DAV1D_SHA256"],
+                zlib_version=PINS["ZLIB_VERSION"], zlib_sha256=PINS["ZLIB_SHA256"])
+
+
+def dovi_inputs():
+    names = ("LIBDOVI_VERSION", "LIBDOVI_SHA256", "LIBDOVI_LOCK_SHA256", "RUST_VERSION", "RUST_TARGET",
+             "CARGO_C_VERSION", "CARGO_C_SHA256")
+    return {**compiler_inputs(), **{name.lower(): PINS[name] for name in names},
+            "build_script_sha256": text_sha256(ROOT / DOVI_SCRIPT)}
+
+
+def replace_prefix(stage, prefix):
+    previous = stage.parent / "previous"
+    if prefix.exists():
+        prefix.rename(previous)
+    try:
+        stage.rename(prefix)
+    except OSError:
+        if previous.exists():
+            previous.rename(prefix)
+        raise
 
 
 def build_ffmpeg(prefix, jobs):
     output_path(prefix)
-    # Only replace directories that a previous FFmpeg build identified as Akarin outputs.
     if prefix.exists() and any(prefix.iterdir()):
         identity = prefix / "lsmas-remote.txt"
         if not identity.is_file() or identity.read_text().strip().removesuffix(".git") != FFMPEG_REPO:
             raise ValueError(f"Cannot replace {prefix} without an Akarin FFmpeg build identity")
+    dav1d, zlib = PINS["DAV1D_VERSION"], PINS["ZLIB_VERSION"]
+    dav1d_src = source_archive(f"dav1d-{dav1d}.tar.gz",
+                               f"https://codeload.github.com/videolan/dav1d/tar.gz/refs/tags/{dav1d}", PINS["DAV1D_SHA256"])
+    zlib_src = source_archive(f"zlib-{zlib}.tar.gz",
+                              f"https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v{zlib}", PINS["ZLIB_SHA256"])
     prefix.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="akarin-ffmpeg-", dir=prefix.parent) as work:
         stage = Path(work) / "install"
-        script = ROOT / FFMPEG_SCRIPT
-        host = []
-        if sys.platform == "win32":
-            host = ["wsl", "--exec"]
-
-        def host_path(path):
-            if host:
-                return subprocess.check_output([*host, "wslpath", "-a", path.as_posix()], text=True).strip()
-            return str(path)
-
-        # Build the MinGW tools and objects on the Linux filesystem, including on WSL.
-        # The shared recipe owns only this scratch prefix and publishes after make install succeeds.
-        run(*host, "bash", "-c", '''set -eu
-work=$(mktemp -d -t lsmas-akarin.XXXXXXXX)
-trap 'rm -rf -- "$work"' EXIT
-LSMAS_FFMPEG_PATCH="$6" bash "$1" "$work/install" "$2" 0 "$3" "$4"
-cp -R "$work/install" "$5"
-''', "bash", host_path(script), jobs, FFMPEG_REPO, FFMPEG_COMMIT, host_path(stage), host_path(FFMPEG_PATCH))
+        run_tool(FFMPEG_SCRIPT, stage, jobs, FFMPEG_REPO, FFMPEG_COMMIT, FFMPEG_PATCH, SEEK_PATCH, dav1d_src, zlib_src)
         if (stage / "lsmas-commit.txt").read_text().strip() != FFMPEG_COMMIT:
             raise ValueError(f"FFmpeg build did not use {FFMPEG_COMMIT}")
-        for name in ("dav1d", "zlib"):
-            if (stage / f"{name}-version.txt").read_text().strip() != VERSIONS[f"{name}_version"]:
+        for name, expected in (("dav1d", dav1d), ("zlib", zlib)):
+            if (stage / f"{name}-version.txt").read_text().strip() != expected:
                 raise ValueError(f"FFmpeg build used a different {name} version than the recipe")
         write_prefix_stamp(stage, ffmpeg_inputs())
-        previous = Path(work) / "previous"
-        if prefix.exists():
-            prefix.rename(previous)
+        replace_prefix(stage, prefix)
+
+
+def prepare_ffmpeg(prefix, jobs, skip=False, rebuild=False):
+    if not rebuild:
         try:
-            stage.rename(prefix)
-        except OSError:
-            if previous.exists():
-                previous.rename(prefix)
-            raise
+            verify_prefix(prefix, ffmpeg_inputs())
+            return
+        except (ValueError, OSError) as error:
+            if skip:
+                raise
+            print(f"Building FFmpeg: {error}", flush=True)
+    build_ffmpeg(prefix, jobs)
+
+
+def dovi_file_hashes(prefix):
+    return {name: sha256(prefix / name) for name in DOVI_FILES}
+
+
+def prepare_libdovi(prefix, jobs):
+    inputs = dovi_inputs()
+    if prefix.exists() and any(prefix.iterdir()):
+        marker = prefix / DOVI_MARKER
+        if not marker.is_file():
+            raise ValueError(f"Cannot replace {prefix} without a libdovi build identity")
+        try:
+            recorded = json.loads(marker.read_text(encoding="utf-8"))
+            if isinstance(recorded, dict) and recorded.get("inputs") == inputs:
+                if recorded.get("files") == dovi_file_hashes(prefix):
+                    return
+        except (json.JSONDecodeError, UnicodeDecodeError, FileNotFoundError) as error:
+            print(f"Rebuilding incomplete libdovi prefix: {error}", flush=True)
+    output_path(prefix)
+    archive = source_archive(DOVI_ARCHIVE, DOVI_URL, PINS["LIBDOVI_SHA256"])
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="akarin-libdovi-", dir=prefix.parent) as work:
+        stage = Path(work) / "install"
+        stage.mkdir()
+        run_tool(DOVI_SCRIPT, archive, stage, jobs)
+        identity = {"inputs": inputs, "files": dovi_file_hashes(stage)}
+        (stage / DOVI_MARKER).write_text(json.dumps(identity, indent=2) + "\n", encoding="utf-8")
+        replace_prefix(stage, prefix)
 
 
 def package_release(output):
     with tempfile.TemporaryDirectory(dir=output) as work:
         archive = Path(work) / "release.zip"
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-            for name in ("lsmasnative.dll", "lsmasnative.pdb", "build-manifest.txt", "libdovi-LICENSE.txt"):
+            for name in RELEASE_FILES:
                 bundle.write(output / name, name)
         digest = sha256(archive)
         asset = output / f"lsmasnative-win64-akarinvs_{digest[:16]}.zip"
         archive.replace(asset)
     print(f"{digest}  {asset.name}")
+    return asset
+
+
+def publish_files(stage, output, names):
+    # An open DLL or PDB can prevent replacement on Windows. Roll back the whole loose set on failure.
+    backups = stage / "previous"
+    replaced = []
+    try:
+        for name in names:
+            target, backup = output / name, backups / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if target.exists():
+                if not target.is_file():
+                    raise ValueError(f"Expected a regular output file at {target}")
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                target.replace(backup)
+            replaced.append((target, backup))
+            (stage / name).replace(target)
+    except (OSError, ValueError):
+        for target, backup in reversed(replaced):
+            if backup.exists():
+                backup.replace(target)
+            else:
+                target.unlink(missing_ok=True)
+        raise
+
+
+def build_native(args, prefix, dovi):
+    output = (ROOT / args.out_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    head = git(ROOT, "rev-parse", "HEAD")
+    version = git(ROOT, "describe", "--tags", "--always", head)
+    # Compare normalized content. A Windows working tree can have CRLF and different WSL stat data.
+    if git(ROOT, "-c", "core.autocrlf=input", "-c", "core.safecrlf=false", "diff", "--name-only", head, "--"):
+        version += "-dirty"
+    defines = dict(LSMAS_NATIVE_VERSION=version, LSMAS_NATIVE_GIT_HEAD=head[:12], LSMAS_NATIVE_ZIG_VERSION="unused",
+                   LSMAS_NATIVE_XCLANG_VERSION=PINS["XCLANG_VERSION"], LSMASHWORKS_GIT_URL=args.lsmas_works_repo,
+                   LSMASHWORKS_GIT_HEAD=LSW_COMMIT[:12], LSMASHWORKS_GIT_BRANCH=args.lsmas_works_ref_label,
+                   FFMPEG_GIT_URL=FFMPEG_REPO, FFMPEG_GIT_HEAD=FFMPEG_COMMIT[:12] + "+mov-audio-end+seek-init",
+                   FFMPEG_GIT_BRANCH="lsmas", DAV1D_VERSION=PINS["DAV1D_VERSION"], ZLIB_VERSION_STR=PINS["ZLIB_VERSION"])
+    with tempfile.TemporaryDirectory(prefix="akarin-source-") as work, tempfile.TemporaryDirectory(dir=output) as staging:
+        private, header, stage = Path(work) / "source", Path(work) / "version.h", Path(staging)
+        prepare_source((ROOT / args.lsmas_works_dir).resolve(), args.lsmas_works_repo, args.lsmas_works_ref, private)
+        header.write_text("".join(f"#define {key} {json.dumps(value)}\n" for key, value in defines.items()), encoding="utf-8")
+        run_tool("scripts/link_akarin_xclang.sh", ROOT / "src/LsmasNative", private / "common", prefix, dovi, header,
+                 stage, "release" if args.release else "debug", args.jobs)
+        shutil.copy2(dovi / DOVI_LICENSE, stage / "libdovi-LICENSE.txt")
+        dovi_recipe = dovi_inputs()
+        manifest = dict(variant="akarinvs", lsmasnative_version=version, lsmasnative_git_head=head, zig_version="unused",
+                        ffmpeg_repo=FFMPEG_REPO, ffmpeg_ref="lsmas",
+                        ffmpeg_commit=FFMPEG_COMMIT, ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH),
+                        ffmpeg_seek_patch_sha256=text_sha256(SEEK_PATCH), ffmpeg_build_key=build_key(ffmpeg_inputs()),
+                        lsmashworks_repo=args.lsmas_works_repo, lsmashworks_ref=args.lsmas_works_ref_label,
+                        lsmashworks_commit=LSW_COMMIT, observer_patch_sha256=text_sha256(OBSERVER_PATCH),
+                        audio_patch_sha256=text_sha256(AUDIO_PATCH), libdovi_source=DOVI_URL, libdovi_package=DOVI_ARCHIVE,
+                        libdovi_build_key=build_key(dovi_recipe), **dovi_recipe,
+                        libdovi_archive_sha256=sha256(dovi / "lib/libdovi.a"), dll_sha256=sha256(stage / "lsmasnative.dll"),
+                        pdb_sha256=sha256(stage / "lsmasnative.pdb"), dwarf_sha256=sha256(stage / DWARF))
+        (stage / "build-manifest.txt").write_text("".join(f"{key}={value}\n" for key, value in manifest.items()),
+                                                 encoding="utf-8", newline="\n")
+        names = list(RELEASE_FILES)
+        if args.release:
+            names.append(package_release(stage).name)
+        publish_files(stage, output, names)
+    print(f"Built {output / 'lsmasnative.dll'}")
+
+
+@contextmanager
+def build_lock():
+    # The same Linux process owns cache replacement for both Windows/WSL and native Linux callers.
+    import fcntl
+    deps = ROOT / "build-deps"
+    deps.mkdir(exist_ok=True)
+    with (deps / ".akarin-build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def build_in_wsl(args):
+    command = ["wsl", "--cd", str(ROOT), "--exec", "python3", "scripts/build_akarin_native.py"]
+    paths = {"lsmas_works_dir", "ffmpeg_prefix", "libdovi_prefix", "out_dir"}
+    for key, value in vars(args).items():
+        if key == "zig" or value is None or value is False:
+            continue
+        command.append("--" + key.replace("_", "-"))
+        if value is True:
+            continue
+        if key in paths:
+            path = Path(value)
+            value = path.as_posix()
+            if path.is_absolute():
+                value = subprocess.check_output(["wsl", "--exec", "wslpath", "-a", value], text=True).strip()
+        command.append(str(value))
+    run(*command)
 
 
 def main():
@@ -144,9 +288,10 @@ def main():
     parser.add_argument("--lsmas-works-ref", default=LSW_COMMIT)
     parser.add_argument("--lsmas-works-ref-label", default="master")
     parser.add_argument("--ffmpeg-prefix", default=FFMPEG_PREFIX)
+    parser.add_argument("--libdovi-prefix", default=DOVI_PREFIX)
     parser.add_argument("--ffmpeg-only", action="store_true", help="Prepare the Akarin FFmpeg prefix and exit")
     parser.add_argument("--out-dir", default="artifacts/native/win-x64")
-    parser.add_argument("--zig", default="zig")
+    parser.add_argument("--zig", help=argparse.SUPPRESS)
     parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--github-env", action="store_true")
@@ -155,64 +300,27 @@ def main():
     mode.add_argument("--rebuild-ffmpeg", action="store_true")
     args = parser.parse_args()
     if args.github_env:
-        print(f"ZIG_VERSION={VERSIONS['zig_version']}")
-        print(f"FFMPEG_COMMIT={FFMPEG_COMMIT}")
-        print(f"FFMPEG_BUILD_KEY={build_key(ffmpeg_inputs())}")
-        print(f"FFMPEG_PREFIX={FFMPEG_PREFIX}")
+        env = dict(**PINS, FFMPEG_COMMIT=FFMPEG_COMMIT, FFMPEG_BUILD_KEY=build_key(ffmpeg_inputs()),
+                   FFMPEG_PREFIX=FFMPEG_PREFIX, LIBDOVI_BUILD_KEY=build_key(dovi_inputs()), LIBDOVI_PREFIX=DOVI_PREFIX)
+        for key, value in env.items():
+            print(f"{key}={value}")
         return
-    if not args.ffmpeg_only:
-        zig = shutil.which(args.zig)
-        if not zig or subprocess.check_output([zig, "version"], text=True).strip() != VERSIONS["zig_version"]:
-            parser.error(f"Use Zig {VERSIONS['zig_version']} on PATH or pass --zig")
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.zig:
+        print("The --zig option is obsolete. The native build uses xclang.", file=sys.stderr)
+    if sys.platform == "win32":
+        build_in_wsl(args)
+        return
     prefix = (ROOT / args.ffmpeg_prefix).resolve()
-    if args.rebuild_ffmpeg:
-        build_ffmpeg(prefix, args.jobs)
-    else:
-        try:
-            verify_prefix(prefix, ffmpeg_inputs())
-        except (ValueError, OSError) as error:
-            if args.skip_ffmpeg:
-                raise
-            print(f"Building FFmpeg: {error}", flush=True)
-            build_ffmpeg(prefix, args.jobs)
-    if args.ffmpeg_only:
-        print(f"FFmpeg prefix ready at {prefix}")
-        return
-
-    deps = ROOT / "build-deps"
-    dovi = prepare_libdovi(deps)
-    output = (ROOT / args.out_dir).resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    metadata = dict(lsmasnative_version=git(ROOT, "describe", "--tags", "--always", "--dirty"),
-                    lsmasnative_git_head=git(ROOT, "rev-parse", "--short=12", "HEAD"),
-                    lsmasnative_zig_version=VERSIONS["zig_version"], lsmashworks_git_url=args.lsmas_works_repo,
-                    lsmashworks_git_head=LSW_COMMIT[:12], lsmashworks_git_branch=args.lsmas_works_ref_label,
-                    ffmpeg_git_url=FFMPEG_REPO, ffmpeg_git_head=FFMPEG_COMMIT[:12] + "+mov-audio-end", ffmpeg_git_branch="lsmas",
-                    dav1d_version=VERSIONS["dav1d_version"], zlib_version=VERSIONS["zlib_version"])
-    with tempfile.TemporaryDirectory(prefix="akarin-", dir=deps) as work:
-        private = Path(work) / "source"
-        prepare_source((ROOT / args.lsmas_works_dir).resolve(), args.lsmas_works_repo, args.lsmas_works_ref, private)
-        run(zig, "build", "--build-file", ROOT / "src/LsmasNative/build.zig", "--prefix", Path(work) / "install",
-            "-Dtarget=x86_64-windows-gnu", "-Dffmpeg_static=true", f"-Dffmpeg_prefix={prefix}",
-            f"-Dlibdovi_prefix={dovi}", f"-Dl_smash_works_dir={private}",
-            "-Doptimize=" + ("ReleaseFast" if args.release else "Debug"),
-            *(f"-D{key}={value}" for key, value in metadata.items()))
-        for name in ("lsmasnative.dll", "lsmasnative.pdb"):
-            shutil.copy2(Path(work) / "install/bin" / name, output / name)
-    shutil.copy2(dovi / DOVI_LICENSE, output / "libdovi-LICENSE.txt")
-    manifest = dict(variant="akarinvs", lsmasnative_version=metadata["lsmasnative_version"],
-                    zig_version=VERSIONS["zig_version"], ffmpeg_repo=FFMPEG_REPO,
-                    ffmpeg_ref="lsmas", ffmpeg_commit=FFMPEG_COMMIT, lsmashworks_repo=args.lsmas_works_repo,
-                    lsmashworks_ref=args.lsmas_works_ref_label, lsmashworks_commit=LSW_COMMIT,
-                    observer_patch_sha256=text_sha256(OBSERVER_PATCH), audio_patch_sha256=text_sha256(AUDIO_PATCH),
-                    ffmpeg_patch_sha256=text_sha256(FFMPEG_PATCH), lsmasnative_git_head=git(ROOT, "rev-parse", "HEAD"),
-                    dll_sha256=sha256(output / "lsmasnative.dll"), libdovi_package=DOVI_PACKAGE,
-                    libdovi_sha256=DOVI_SHA256)
-    (output / "build-manifest.txt").write_text("".join(f"{key}={value}\n" for key, value in manifest.items()),
-                                              encoding="utf-8", newline="\n")
-    print(f"Built {output / 'lsmasnative.dll'}")
-    if args.release:
-        package_release(output)
+    dovi = (ROOT / args.libdovi_prefix).resolve()
+    with build_lock():
+        prepare_ffmpeg(prefix, args.jobs, args.skip_ffmpeg, args.rebuild_ffmpeg)
+        if args.ffmpeg_only:
+            print(f"FFmpeg prefix ready at {prefix}")
+            return
+        prepare_libdovi(dovi, args.jobs)
+        build_native(args, prefix, dovi)
 
 
 if __name__ == "__main__":

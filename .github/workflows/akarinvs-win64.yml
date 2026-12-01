@@ -24,6 +24,10 @@ jobs:
     env:
       OUT_DIR: artifacts/native/win-x64-akarinvs
 
+    outputs:
+      archive: ${{ steps.verify.outputs.archive }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -36,31 +40,66 @@ jobs:
       - name: Read pinned build inputs
         run: python3 scripts/build_akarin_native.py --github-env >> "$GITHUB_ENV"
 
-      - name: Setup pinned Zig
-        uses: xyzzylabs/setup-zig@c0fdcf100ed8a4e5619d2bf55fae0bf0dab9ba0a # v1.0.7
-        with:
-          version: ${{ env.ZIG_VERSION }}
+      - name: Prepare xclang, Rust and native build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends meson ninja-build nasm pkgconf llvm
+          bash scripts/setup_native_toolchain.sh "$RUNNER_TEMP/lsmas-toolchain"
 
-      - name: Cache FFmpeg prefix
+      - name: Cache FFmpeg, dav1d and zlib
         uses: actions/cache@v6
         with:
           path: ${{ env.FFMPEG_PREFIX }}
-          key: ffmpeg-akarinvs-${{ runner.os }}-${{ env.FFMPEG_BUILD_KEY }}
+          key: ffmpeg-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_BUILD_KEY }}
+
+      - name: Cache source-built libdovi
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.LIBDOVI_PREFIX }}
+          key: libdovi-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBDOVI_BUILD_KEY }}
 
       - name: Build lsmasnative
         run: python3 scripts/build_akarin_native.py --release --out-dir "$OUT_DIR"
 
-      - name: Verify static dependencies
+      - name: Verify imports, debug symbols and release ZIP
+        id: verify
         shell: bash
         run: |
           set -euo pipefail
-          test -s "$OUT_DIR/lsmasnative.pdb"
-          test "$(find "$OUT_DIR" -maxdepth 1 -iname '*.dll' | wc -l)" -eq 1
-          imports="$(objdump -p "$OUT_DIR/lsmasnative.dll" | awk '/DLL Name:/ {print $NF}')"
+          cd "$OUT_DIR"
+          archives=(lsmasnative-win64-akarinvs_*.zip)
+          test "${#archives[@]}" -eq 1
+          archive=${archives[0]}
+          sha=$(sha256sum "$archive" | cut -d' ' -f1)
+          test "$archive" = "lsmasnative-win64-akarinvs_${sha:0:16}.zip"
+          unzip -q "$archive" -d "$RUNNER_TEMP/release-check"
+          for file in lsmasnative.dll lsmasnative.pdb .debug/lsmasnative.dll.debug build-manifest.txt libdovi-LICENSE.txt; do
+            cmp "$file" "$RUNNER_TEMP/release-check/$file"
+          done
+          cd "$RUNNER_TEMP/release-check"
+          test "$(find . -iname '*.dll' | wc -l)" -eq 1
+          imports=$(llvm-objdump -p lsmasnative.dll | awk '/DLL Name:/ {print $NF}')
           test -n "$imports"
-          if grep -Ei '^(lib)?(dovi|avcodec|avformat|avutil|swscale|swresample|dav1d|zlib|gcc_s|winpthread|unwind).*\.dll$' <<< "$imports"; then
-            exit 1
-          fi
+          if grep -Ei '^(lib)?(dovi|avcodec|avformat|avutil|swscale|swresample|dav1d|zlib|gcc_s|winpthread|unwind).*\.dll$' <<< "$imports"; then exit 1; fi
+          sections=$(llvm-objdump -h lsmasnative.dll)
+          if grep -F '.debug_info' <<< "$sections"; then exit 1; fi
+          symbols=$(llvm-objdump -h .debug/lsmasnative.dll.debug)
+          grep -F '.debug_info' <<< "$symbols"
+          # GNU objdump follows the debuglink only when the companion CRC matches.
+          debuglink=$(LC_ALL=C DEBUGINFOD_URLS= objdump --dwarf=links,follow-links lsmasnative.dll)
+          grep -F 'Found separate debug info file: .debug/lsmasnative.dll.debug' <<< "$debuglink"
+          codeview=$(llvm-readobj --coff-debug-directory lsmasnative.dll)
+          pdb=$(llvm-pdbutil dump --summary lsmasnative.pdb)
+          for field in GUID Age; do
+            expected=$(awk -v key="PDB$field:" '$1 == key {print $2}' <<< "$codeview")
+            actual=$(awk -v key="$field:" '$1 == key {print $2}' <<< "$pdb")
+            if [[ -z $expected || $expected != "$actual" ]]; then
+              echo "PDB $field mismatch (DLL $expected, PDB $actual)" >&2
+              exit 1
+            fi
+          done
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Upload lsmasnative artifact
         uses: actions/upload-artifact@v7
@@ -69,23 +108,28 @@ jobs:
           path: |
             ${{ env.OUT_DIR }}/lsmasnative.dll
             ${{ env.OUT_DIR }}/lsmasnative.pdb
+            ${{ env.OUT_DIR }}/.debug/lsmasnative.dll.debug
             ${{ env.OUT_DIR }}/build-manifest.txt
             ${{ env.OUT_DIR }}/libdovi-LICENSE.txt
+          include-hidden-files: true
           if-no-files-found: error
 
-      - name: Upload pinned release ZIP
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload checksum-named release ZIP
         uses: actions/upload-artifact@v7
         with:
-          path: ${{ env.OUT_DIR }}/lsmasnative-win64-akarinvs_*.zip
+          path: ${{ env.OUT_DIR }}/${{ steps.verify.outputs.archive }}
           archive: false
           if-no-files-found: error
 
   audio-regression:
-    name: verify Windows audio reads
+    name: verify Windows decoding from the release ZIP
     needs: build
     runs-on: windows-2025
     timeout-minutes: 15
+    env:
+      RELEASE_ZIP: ${{ needs.build.outputs.archive }}
+      RELEASE_SHA256: ${{ needs.build.outputs.sha256 }}
+      OUT_DIR: artifacts/native/win-x64-akarinvs
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v6
@@ -93,9 +137,30 @@ jobs:
           python-version: '3.12'
       - uses: actions/download-artifact@v8
         with:
-          name: lsmasnative-win64-akarinvs
-          path: artifacts/native/win-x64-akarinvs
+          name: ${{ needs.build.outputs.archive }}
+          path: artifacts/release
+          skip-decompress: true
+      - name: Extract the verified release
+        run: |
+          $zip = Join-Path artifacts/release $env:RELEASE_ZIP
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:RELEASE_SHA256) { throw 'Release ZIP checksum mismatch' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:OUT_DIR
       - name: Install media fixture tools
         run: choco install ffmpeg --no-progress -y
       - name: Check decoded lengths, index reuse and seeks
-        run: python scripts/test_native_audio_reads.py --native-library artifacts/native/win-x64-akarinvs/lsmasnative.dll
+        run: python scripts/test_native_audio_reads.py --native-library "$env:OUT_DIR/lsmasnative.dll"
+      - name: Check repeat and CFR timestamps
+        run: |
+          python scripts/test_native_repeat_pts.py --native-library "$env:OUT_DIR/lsmasnative.dll"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_native_cfr_pts.py --native-library "$env:OUT_DIR/lsmasnative.dll"
+      - name: Check Dolby Vision metadata and cache reuse
+        run: |
+          $source = Join-Path $env:RUNNER_TEMP regular.mkv
+          $clip = Join-Path $env:RUNNER_TEMP profile8.mp4
+          curl.exe -fsSL --retry 3 https://raw.githubusercontent.com/quietvoid/dovi_tool/libdovi-3.4.0/assets/hevc_tests/regular.mkv -o $source
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((Get-FileHash $source -Algorithm SHA256).Hash -ne '8f1df1bf34973e1fa146800de0d9c8e6fad60dd2f229c88541b7534f720ff38f') { throw 'Fixture checksum mismatch' }
+          ffmpeg -v error -display_rotation 90 -i $source -map 0:v:0 -c copy -tag:v hvc1 -strict unofficial $clip
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python scripts/test_native_dovi_cache.py --native-library "$env:OUT_DIR/lsmasnative.dll" --dv-media $clip -v

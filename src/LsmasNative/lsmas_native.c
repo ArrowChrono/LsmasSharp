@@ -478,6 +478,10 @@ static void init_progress_indicator(
   #define LSMAS_NATIVE_ZIG_VERSION "unknown"
 #endif
 
+#ifndef LSMAS_NATIVE_XCLANG_VERSION
+  #define LSMAS_NATIVE_XCLANG_VERSION "unknown"
+#endif
+
 #ifndef LSMAS_NATIVE_GIT_HEAD
   #define LSMAS_NATIVE_GIT_HEAD "unknown"
 #endif
@@ -560,6 +564,11 @@ LSMAS_NATIVE_API char *lsmas_get_versions_json_utf8( char **error_message )
     if( APPEND_LIT( &b, ",\"zig_version\":" ) != 0 )
         goto oom;
     if( sbuf_append_json_escaped( &b, LSMAS_NATIVE_ZIG_VERSION ) != 0 )
+        goto oom;
+
+    if( APPEND_LIT( &b, ",\"xclang_version\":" ) != 0 )
+        goto oom;
+    if( sbuf_append_json_escaped( &b, LSMAS_NATIVE_XCLANG_VERSION ) != 0 )
         goto oom;
 
     if( APPEND_LIT( &b, ",\"c_compiler_version\":" ) != 0 )

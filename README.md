@@ -44,35 +44,25 @@ A fresh `.lwi` collects in-band RPUs during the regular HEVC packet scan, includ
 
 ## Reproducible Akarin Windows x64 builds
 
-Run `python scripts/build_akarin_native.py --release` on Windows or Ubuntu 24.04.
-Install the Zig version pinned in `scripts/native_build_common.py`, Python 3.10+,
-Git and a tar with zstd support. On Windows the FFmpeg build uses Ubuntu in WSL.
-The Windows entry `scripts/build_win64.ps1` also builds the managed solution.
+The release uses xclang and LLD for the C sources and final Win64 link. It builds libdovi 3.4.0 from the checked upstream source archive and its Cargo.lock with `xclang cargo`, rustc, cargo-c and the `x86_64-pc-windows-gnullvm` target. The script pins the tools, source digests and Akarin revisions. Rust, LLVM and the media libraries are build-time dependencies. [Pins](scripts/native_build_common.py) · [Build entry](scripts/build_akarin_native.py)
 
-To prepare FFmpeg and link the DLL in separate steps, run these commands from the repository root.
+Use Linux x86-64 (Ubuntu 24.04 in CI) or Ubuntu in WSL on Windows. Install Python 3.10+, Git, rustup, curl, tar with xz support, Make, Meson, Ninja, NASM and pkgconf on the Linux side. From the repository, prepare the pinned tools in a user-owned directory. The default location below is also used by the Windows entry. Run this command in Linux or WSL.
 
-```powershell
-$prefix = "build-deps/ffmpeg-akarin"
-./scripts/build_ffmpeg_lsmas_win64_local_mingw_static_wsl.ps1 -OutputDir $prefix
-./scripts/build_lsmasnative_win64_zig.ps1 -FfmpegPrefix $prefix -Release
+```sh
+bash scripts/setup_native_toolchain.sh "${XDG_CACHE_HOME:-$HOME/.cache}/lsmassharp/native-toolchain"
 ```
 
-The WSL entry uses `--ffmpeg-only` to build or reuse a verified prefix under `build-deps/` or
-`artifacts/`. Use `-Clean` to force a rebuild and `-Jobs` to set build parallelism. The pinned
-recipe replaces the old `-FfmpegRepo`, `-FfmpegRef`, `-LsMashRepo` and `-LsMashRef` options.
-Only the second step requires Zig. On Linux, pass `--ffmpeg-only` to the Python build, then run
-`bash scripts/build_lsmasnative_win64_zig.sh --ffmpeg-prefix PATH --release` with the same prefix.
+Build the release on Windows with `python scripts/build_akarin_native.py --release`, or use `python3` on Linux. `scripts/build_win64.ps1` also builds the managed solution. For a custom tool directory, source its `env.sh` in Linux, or set `LSMAS_TOOLCHAIN_DIR` in the Linux build environment. To separate dependency preparation and linking, run the following from the repository root.
 
-The build pins Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`, applies the index
-observer and audio patches, and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
-before static linking. Local dependencies live under `build-deps/`. Use
-`--skip-ffmpeg --ffmpeg-prefix PATH` to reuse a built Akarin prefix, or `--lsmas-works-dir PATH`
-to read the pinned commit from an existing Git tree. The default output directory,
-`artifacts/native/win-x64/`, contains the DLL, PDB, libdovi license and build manifest.
-Release builds also place these four files at the root of a ZIP named with the first
-16 hex digits of its SHA-256 and print the full digest. Windows packagers can pin that
-filename and digest. The manifest records the native revision, patch hashes and DLL SHA-256.
-A manual `akarinvs-win64` workflow run makes the same ZIP available as a downloadable artifact.
+```powershell
+$prefix = "build-deps/ffmpeg-akarin-xclang-win64"
+python scripts/build_akarin_native.py --ffmpeg-only --ffmpeg-prefix $prefix --jobs 8
+python scripts/build_akarin_native.py --release --skip-ffmpeg --ffmpeg-prefix $prefix
+```
+
+FFmpeg, dav1d and zlib share one cache prefix. Its identity includes the xclang distribution, sources, build recipe, and both FFmpeg patches for MOV audio ends and binary seeks. libdovi uses a separate verified prefix that includes its Rust target, lockfile and tool versions. The build verifies the cached static libraries and the libdovi header and license before reuse. The two Akarin source trees are patched in private work directories. Use `--rebuild-ffmpeg` for a clean FFmpeg build and `--lsmas-works-dir PATH` to reuse the pinned objects from an existing Git tree. The older FFmpeg and Zig-named wrapper entry points call the same build. [Cache identities](scripts/build_akarin_native.py)
+
+The default output directory is `artifacts/native/win-x64/`. A release ZIP named `lsmasnative-win64-akarinvs_<first 16 hex digits of ZIP SHA-256>.zip` has the DLL, matching PDB, build manifest and libdovi license at the root. It also includes `.debug/lsmasnative.dll.debug`, the DWARF companion referenced by the stripped DLL. The manifest records the revision, patches, Rust and xclang inputs, and SHA-256 of the DLL and symbol files. The native CI workflow builds this ZIP on Linux, checks its contents and dependencies, and runs Windows decoding tests against the extracted DLL. [Win64 workflow](.github/workflows/akarinvs-win64.yml)
 
 ## Native audio regression tests
 

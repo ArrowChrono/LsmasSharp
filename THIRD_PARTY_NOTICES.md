@@ -22,7 +22,7 @@ This repository builds and/or integrates with third-party projects. Their licens
 
 ## libdovi
 
-The Akarin Windows x64 DLL statically links libdovi 3.4.0, copyright © 2026 quietvoid, under the MIT license. The build extracts the C header, static archive and license from the SHA-256-pinned MSYS2 MinGW64 package. The native artifact includes the license as `libdovi-LICENSE.txt`. [Upstream source](https://github.com/quietvoid/dovi_tool/tree/libdovi-3.4.0/dolby_vision) · [MSYS2 package](https://packages.msys2.org/package/mingw-w64-x86_64-libdovi)
+The Akarin Windows x64 DLL statically links libdovi 3.4.0, copyright © 2026 quietvoid, under the MIT license. The build verifies the upstream source archive, builds the Rust static library and generates the C header with cargo-c. The native artifact includes the upstream license as `libdovi-LICENSE.txt`. [Upstream source and license](https://github.com/quietvoid/dovi_tool/tree/libdovi-3.4.0/dolby_vision)
 
 ## NuGet package note
 

@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 spec = importlib.util.spec_from_file_location("build_akarin_native", pathlib.Path(__file__).with_name("build_akarin_native.py"))
@@ -32,6 +33,42 @@ class NativeBuildTests(unittest.TestCase):
         root_patch.start()
         self.addCleanup(root_patch.stop)
 
+    def test_release_zip_preserves_existing_members_and_adds_external_dwarf(self):
+        output = self.root / "release"
+        (output / ".debug").mkdir(parents=True)
+        names = ("lsmasnative.dll", "lsmasnative.pdb", "build-manifest.txt", "libdovi-LICENSE.txt",
+                 ".debug/lsmasnative.dll.debug")
+        for name in names:
+            (output / name).write_bytes(name.encode())
+        build.package_release(output)
+        archive, = output.glob("*.zip")
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        self.assertEqual(f"lsmasnative-win64-akarinvs_{digest[:16]}.zip", archive.name)
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertCountEqual(names, bundle.namelist())
+            for name in names:
+                self.assertEqual(name.encode(), bundle.read(name))
+
+    def test_failed_publication_restores_existing_release_files(self):
+        output, stage = self.root / "out", self.root / "stage"
+        output.mkdir()
+        stage.mkdir()
+        (output / "lsmasnative.dll").write_bytes(b"previous DLL")
+        (output / "lsmasnative.pdb").write_bytes(b"previous PDB")
+        (stage / "lsmasnative.dll").write_bytes(b"new DLL")
+        with self.assertRaises(FileNotFoundError):
+            build.publish_files(stage, output, ["lsmasnative.dll", "lsmasnative.pdb"])
+        self.assertEqual(b"previous DLL", (output / "lsmasnative.dll").read_bytes())
+        self.assertEqual(b"previous PDB", (output / "lsmasnative.pdb").read_bytes())
+
+    def test_ci_exports_distinct_cache_keys_and_pinned_toolchain(self):
+        lines = subprocess.check_output([build.sys.executable, build.__file__, "--github-env"], text=True)
+        env = dict(line.split("=", 1) for line in lines.splitlines())
+        self.assertEqual("23.1.6.1", env.get("XCLANG_VERSION"))
+        self.assertEqual("x86_64-pc-windows-gnullvm", env.get("RUST_TARGET"))
+        self.assertNotEqual(env["FFMPEG_BUILD_KEY"], env["LIBDOVI_BUILD_KEY"])
+        self.assertNotEqual(env["FFMPEG_PREFIX"], env["LIBDOVI_PREFIX"])
+
     def test_matching_stamp_accepts_archives_and_writes_decoder_contract(self):
         common.write_prefix_stamp(self.prefix, self.inputs)
         marker = json.loads((self.prefix / "lsmas-build.json").read_text())
@@ -45,7 +82,7 @@ class NativeBuildTests(unittest.TestCase):
     def test_missing_or_old_stamp_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "no build identity"):
             common.verify_prefix(self.prefix, self.inputs)
-        for old in ({}, {"inputs": dict(self.inputs, build_script_sha256="previous-recipe")},
+        for old in (None, [], {}, {"inputs": dict(self.inputs, build_script_sha256="previous-recipe")},
                     {"inputs": dict(self.inputs, ffmpeg_commit="b" * 40)}):
             with self.subTest(marker=old):
                 (self.prefix / "lsmas-build.json").write_text(json.dumps(old))
@@ -82,58 +119,96 @@ class NativeBuildTests(unittest.TestCase):
         marker = prefix / "lsmas-build.json"
         marker.write_text("previous build")
         failure = subprocess.CalledProcessError(1, ["bash", "build"])
-        with mock.patch.object(build.sys, "platform", "linux"), mock.patch.object(build, "run", side_effect=failure):
+        with (mock.patch.object(build, "source_archive", return_value=self.root / "archive"),
+              mock.patch.object(build, "run_tool", side_effect=failure)):
             with self.assertRaises(subprocess.CalledProcessError):
                 build.build_ffmpeg(prefix, 2)
         self.assertEqual("previous build", marker.read_text())
         self.assertFalse((prefix / "include/lsmas_ffmpeg_contract.h").exists())
 
-    def test_ffmpeg_only_builds_and_reuses_a_patched_prefix_without_zig(self):
+    def test_ffmpeg_only_builds_and_reuses_a_patched_prefix_without_rust(self):
         prefix = self.root / "build-deps/ffmpeg"
 
-        def build_libraries(*command):
+        def build_libraries(script, stage, jobs, repo, commit, mov, seek, dav1d, zlib):
             self.assertFalse(prefix.exists())
-            self.assertEqual(2, command[-5])
-            self.assertEqual(build.FFMPEG_COMMIT, command[-3])
-            self.assertEqual(str(build.FFMPEG_PATCH), command[-1])
-            stage = pathlib.Path(command[-2])
+            self.assertEqual((build.FFMPEG_SCRIPT, 2, build.FFMPEG_COMMIT), (script, jobs, commit))
+            self.assertEqual((build.FFMPEG_PATCH, build.SEEK_PATCH), (mov, seek))
             (stage / "lib").mkdir(parents=True)
             (stage / "include").mkdir()
             for name in common.ARCHIVES:
                 (stage / "lib" / name).write_bytes(name.encode())
-            (stage / "lsmas-commit.txt").write_text(build.FFMPEG_COMMIT)
+            (stage / "lsmas-commit.txt").write_text(commit)
             for name in ("dav1d", "zlib"):
-                (stage / f"{name}-version.txt").write_text(build.VERSIONS[f"{name}_version"])
+                (stage / f"{name}-version.txt").write_text(build.PINS[name.upper() + "_VERSION"])
 
-        argv = ["build_akarin_native.py", "--ffmpeg-only", "--ffmpeg-prefix", str(prefix),
-                "--jobs", "2", "--zig", "unavailable-zig"]
+        argv = ["build_akarin_native.py", "--ffmpeg-only", "--ffmpeg-prefix", str(prefix), "--jobs", "2"]
         with (mock.patch.object(build.sys, "platform", "linux"), mock.patch.object(build.sys, "argv", argv),
-              mock.patch.object(build, "run", side_effect=build_libraries) as recipe):
+              mock.patch.object(build, "build_lock"), mock.patch.object(build, "source_archive"),
+              mock.patch.object(build, "run_tool", side_effect=build_libraries) as recipe,
+              mock.patch.object(build, "prepare_libdovi") as rust):
             build.main()
             common.verify_prefix(prefix, build.ffmpeg_inputs())
             build.main()
             recipe.assert_called_once()
+            rust.assert_not_called()
 
-    def test_cache_key_tracks_only_the_pinned_ffmpeg_build_inputs(self):
-        patch = self.root / "mov.patch"
-        recipe = self.root / "build.sh"
-        patch.write_bytes(b"change MOV end\r\n")
-        recipe.write_bytes(b"build FFmpeg\n")
-        versions = {"zig_version": "zig", "dav1d_version": "dav1d", "zlib_version": "zlib"}
-        with mock.patch.multiple(build, ROOT=self.root, FFMPEG_PATCH=patch, FFMPEG_SCRIPT=recipe.name,
-                                 FFMPEG_COMMIT="a" * 40, VERSIONS=versions):
-            expected = {"ffmpeg_commit": "a" * 40, "dav1d_version": "dav1d", "zlib_version": "zlib",
-                        "ffmpeg_patch_sha256": hashlib.sha256(b"change MOV end\n").hexdigest(),
-                        "build_script_sha256": hashlib.sha256(b"build FFmpeg\n").hexdigest()}
-            self.assertEqual(expected, build.ffmpeg_inputs())
-            key = common.build_key(expected)
-            self.assertEqual(key, common.build_key(dict(reversed(list(expected.items())))))
-            versions["zig_version"] = "another Zig version"
-            patch.write_bytes(b"change MOV end\n")
-            self.assertEqual(key, common.build_key(build.ffmpeg_inputs()))
-            for name in expected:
+    def test_cache_keys_track_their_toolchain_sources_and_patches(self):
+        seek = self.root / "seek.patch"
+        seek.write_bytes(b"seek fix\r\n")
+        with mock.patch.object(build, "SEEK_PATCH", seek):
+            original_ffmpeg = build.ffmpeg_inputs()
+            original_dovi = build.dovi_inputs()
+            ffmpeg_key = common.build_key(original_ffmpeg)
+            self.assertEqual(ffmpeg_key, common.build_key(dict(reversed(list(original_ffmpeg.items())))))
+            seek.write_bytes(b"seek fix\n")
+            self.assertEqual(ffmpeg_key, common.build_key(build.ffmpeg_inputs()))
+            self.assertEqual(hashlib.sha256(b"seek fix\n").hexdigest(), original_ffmpeg["ffmpeg_seek_patch_sha256"])
+            self.assertEqual(common.text_sha256(build.FFMPEG_PATCH), original_ffmpeg["ffmpeg_patch_sha256"])
+            seek.write_text("different seek fix")
+            self.assertNotEqual(ffmpeg_key, common.build_key(build.ffmpeg_inputs()))
+            self.assertEqual(original_dovi, build.dovi_inputs())
+            for pin in ("XCLANG_VERSION", "XCLANG_SHA256", "RUST_VERSION", "RUST_TARGET", "LIBDOVI_SHA256",
+                        "CARGO_C_VERSION", "CARGO_C_SHA256", "LIBDOVI_LOCK_SHA256", "DAV1D_SHA256", "ZLIB_SHA256"):
+                with self.subTest(pin=pin):
+                    before = build.ffmpeg_inputs()
+                    with mock.patch.dict(build.PINS, {pin: "different"}):
+                        self.assertEqual(before != build.ffmpeg_inputs(), pin.startswith(("XCLANG_", "DAV1D_", "ZLIB_")))
+                        self.assertEqual(original_dovi != build.dovi_inputs(), not pin.startswith(("DAV1D_", "ZLIB_")))
+
+    def test_dovi_cache_verifies_library_header_and_license_before_reuse(self):
+        prefix = self.root / "build-deps/libdovi"
+
+        def install(script, archive, stage, jobs):
+            for name in build.DOVI_FILES:
+                (stage / name).parent.mkdir(parents=True, exist_ok=True)
+                (stage / name).write_bytes(name.encode())
+
+        with (mock.patch.object(build, "source_archive") as download,
+              mock.patch.object(build, "run_tool", side_effect=install) as compile):
+            build.prepare_libdovi(prefix, 2)
+            build.prepare_libdovi(prefix, 2)
+            compile.assert_called_once()
+            download.assert_called_once()
+            for count, name in enumerate(build.DOVI_FILES, start=2):
                 with self.subTest(name=name):
-                    self.assertNotEqual(key, common.build_key(dict(expected, **{name: "changed"})))
+                    (prefix / name).write_bytes(b"altered")
+                    build.prepare_libdovi(prefix, 2)
+                    self.assertEqual(name.encode(), (prefix / name).read_bytes())
+                    self.assertEqual(count, compile.call_count)
+            for corrupt_marker in (b"truncated", b"\xff"):
+                with self.subTest(marker=corrupt_marker):
+                    (prefix / build.DOVI_MARKER).write_bytes(corrupt_marker)
+                    build.prepare_libdovi(prefix, 2)
+                    self.assertEqual(build.dovi_inputs(), json.loads((prefix / build.DOVI_MARKER).read_text())["inputs"])
+
+    def test_corrupt_cached_source_is_rejected_before_extraction(self):
+        cache = self.root / "build-deps/package-cache"
+        cache.mkdir(parents=True)
+        archive = cache / "source.tar.gz"
+        archive.write_bytes(b"incorrect")
+        with mock.patch.object(build, "ROOT", self.root), self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            build.source_archive(archive.name, "unused", hashlib.sha256(b"expected").hexdigest())
+        self.assertEqual(b"incorrect", archive.read_bytes())
 
 
 if __name__ == "__main__":
