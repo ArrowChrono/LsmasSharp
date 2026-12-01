@@ -12,7 +12,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const l_smash_works_dir = b.option([]const u8, "l_smash_works_dir", "L-SMASH-WORKS sources (prepare HOE with scripts/build_hoe_native.py)") orelse "";
+    const l_smash_works_dir = b.option([]const u8, "l_smash_works_dir", "Patched Akarin L-SMASH-Works source directory") orelse "";
     if (l_smash_works_dir.len == 0) {
         std.log.err("Missing L-SMASH-WORKS directory. Pass -Dl_smash_works_dir=...", .{});
         return;
@@ -47,22 +47,8 @@ pub fn build(b: *std.Build) void {
 
     lib.root_module.addCMacro("_FILE_OFFSET_BITS", "64");
 
-    const legacy_xxhash_c = b.pathJoin(&.{ lsw_common_dir, "xxhash.c" });
-    const hoe_lwindex_utils_c = b.pathJoin(&.{ lsw_common_dir, "lwindex_utils.c" });
-
-    const is_legacy_lsw = path_exists(io, legacy_xxhash_c);
-    const is_hoe_lsw = path_exists(io, hoe_lwindex_utils_c);
-
     const lsw_root: std.Build.LazyPath = .{ .cwd_relative = l_smash_works_dir };
     lib.root_module.addIncludePath(lsw_root.path(b, "common"));
-
-    if (is_hoe_lsw and !is_legacy_lsw) {
-        lib.root_module.addCMacro("LSMAS_LSW_VARIANT_HOE", "1");
-        // HOE's common/ expects <xxhash.h> and does not ship xxhash.{c,h} inside common/.
-        lib.root_module.addIncludePath(lsw_root.path(b, "xxHash"));
-    } else {
-        lib.root_module.addCMacro("LSMAS_LSW_VARIANT_HOE", "0");
-    }
 
     const lsmasnative_version = b.option([]const u8, "lsmasnative_version", "lsmasnative version string") orelse "0.0.0-dev";
     lib.root_module.addCMacro("LSMAS_NATIVE_VERSION", b.fmt("\"{s}\"", .{ lsmasnative_version }));
@@ -119,6 +105,7 @@ pub fn build(b: *std.Build) void {
         "video_output.c",
         "audio_output.c",
         "resample.c",
+        "xxhash.c",
     };
     inline for (common_sources) |name| {
         sources.append(b.allocator, b.pathJoin(&.{ "common", name })) catch @panic("OOM");
@@ -133,46 +120,17 @@ pub fn build(b: *std.Build) void {
         }
     }
 
-    if (is_legacy_lsw) {
-        const dovi_prefix = b.option([]const u8, "libdovi_prefix", "Static libdovi prefix for the Akarin RPU parser") orelse
-            @panic("Akarin builds require -Dlibdovi_prefix (see scripts/build_akarin_native.py)");
-        const dovi: std.Build.LazyPath = .{ .cwd_relative = dovi_prefix };
-        lib.root_module.addIncludePath(dovi.path(b, "include"));
-        lib.root_module.addObjectFile(dovi.path(b, "lib/libdovi.a"));
-        lib.root_module.addCSourceFiles(.{ .files = &.{ "lsmas_dovi_cache.c", "lsmas_dovi_rpu.c" }, .flags = c_flags });
-        if (target.result.os.tag == .windows) {
-            // The Rust staticlib uses GNU unwinding and the Windows libraries in dovi.pc.
-            inline for (.{ "unwind", "kernel32", "ntdll", "userenv", "dbghelp" }) |name| {
-                lib.root_module.linkSystemLibrary(name, .{});
-            }
+    const dovi_prefix = b.option([]const u8, "libdovi_prefix", "Static libdovi prefix for the Akarin RPU parser") orelse
+        @panic("Akarin builds require -Dlibdovi_prefix (see scripts/build_akarin_native.py)");
+    const dovi: std.Build.LazyPath = .{ .cwd_relative = dovi_prefix };
+    lib.root_module.addIncludePath(dovi.path(b, "include"));
+    lib.root_module.addObjectFile(dovi.path(b, "lib/libdovi.a"));
+    lib.root_module.addCSourceFiles(.{ .files = &.{ "lsmas_dovi_cache.c", "lsmas_dovi_rpu.c" }, .flags = c_flags });
+    if (target.result.os.tag == .windows) {
+        // The Rust staticlib uses GNU unwinding and the Windows libraries in dovi.pc.
+        inline for (.{ "unwind", "kernel32", "ntdll", "userenv", "dbghelp" }) |name| {
+            lib.root_module.linkSystemLibrary(name, .{});
         }
-        // Legacy common/ ships xxhash.{c,h} and xxh3.h.
-        sources.append(b.allocator, "common/xxhash.c") catch @panic("OOM");
-    } else if (is_hoe_lsw) {
-        // HOE common/ splits index helpers into separate translation units.
-        const hoe_extra = [_][]const u8{
-            "lwindex_parser.c",
-            "lwindex_utils.c",
-            "planar_yuv_sse2.c",
-        };
-        inline for (hoe_extra) |name| {
-            const p = b.pathJoin(&.{ lsw_common_dir, name });
-            if (path_exists(io, p)) {
-                sources.append(b.allocator, b.pathJoin(&.{ "common", name })) catch @panic("OOM");
-            }
-        }
-        // Provide xxhash implementation expected by <xxhash.h> calls.
-        const xxhash_impl = b.pathJoin(&.{ l_smash_works_dir, "xxHash", "xxhash.c" });
-        if (path_exists(io, xxhash_impl)) {
-            sources.append(b.allocator, "xxHash/xxhash.c") catch @panic("OOM");
-        } else {
-            std.log.err("HOE L-SMASH-Works detected, but missing xxHash/xxhash.c under: {s}", .{l_smash_works_dir});
-            @panic("Missing xxHash/xxhash.c for HOE variant.");
-        }
-    } else {
-        std.log.err("Unable to detect L-SMASH-Works common/ variant under: {s}", .{l_smash_works_dir});
-        std.log.err("Expected either common/xxhash.c (legacy) or common/lwindex_utils.c (HOE).", .{});
-        @panic("Unknown L-SMASH-Works common/ variant.");
     }
 
     lib.root_module.addCSourceFiles(.{ .root = lsw_root, .files = sources.items, .flags = c_flags });
@@ -198,7 +156,7 @@ pub fn build(b: *std.Build) void {
         lib.root_module.linkSystemLibrary("z", .{});
     }
 
-    // Optional dependency: l-smash (liblsmash.a). HOE/LSW may use it for MP4/qt indexing.
+    // Some FFmpeg prefixes also provide L-SMASH for MP4/QuickTime indexing.
     const lsmash_static = b.pathJoin(&.{ ffmpeg_prefix, "lib", "liblsmash.a" });
     if (path_exists(io, lsmash_static)) {
         lib.root_module.linkSystemLibrary("lsmash", .{ .preferred_link_mode = .static });

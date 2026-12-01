@@ -313,6 +313,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native-library", type=Path, required=True)
     parser.add_argument("--dv-media", type=Path, required=True)
-    parser.add_argument("--reference-library", type=Path, help="HOE DLL with frame metadata support")
+    parser.add_argument("--reference-library", type=Path, help="Reference DLL that exposes frame metadata")
     ARGS, remaining = parser.parse_known_args()
     unittest.main(argv=[__file__, *remaining])

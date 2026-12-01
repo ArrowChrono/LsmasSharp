@@ -13,7 +13,7 @@ import zipfile
 
 # The embeddable Windows Python does not put the script directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from build_hoe_native import (
+from native_build_common import (
     FFMPEG_SCRIPT, ROOT, VERSIONS, build_key, git, output_path, run, sha256,
     text_sha256, verify_prefix, write_prefix_stamp,
 )

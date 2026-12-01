@@ -29,11 +29,6 @@
 #if !defined(LSMAS_FFMPEG_MOV_AUDIO_END_FIXED) || LSMAS_FFMPEG_MOV_AUDIO_END_FIXED != 1
 #error Native audio requires the FFmpeg MOV audio end correction
 #endif
-#if LSMAS_LSW_VARIANT_HOE
-#include <libavutil/channel_layout.h>
-#include <libavutil/frame.h>
-#include <libavcodec/packet.h>
-#endif
 
 #include "utils.h"
 #include "progress.h"
@@ -46,9 +41,7 @@
 #include "lwlibav_audio.h"
 #include "lwlibav_audio_internal.h"
 #include "lwindex.h"
-#if !LSMAS_LSW_VARIANT_HOE
 #include "lsmas_dovi_cache.h"
-#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -64,7 +57,7 @@
 /* common/lwlibav_audio.c defines this but does not declare it in the public header. */
 void lwlibav_audio_set_log_handler( lwlibav_audio_decode_handler_t *adhp, lw_log_handler_t *lh );
 
-#if defined(_WIN32) && !LSMAS_LSW_VARIANT_HOE
+#ifdef _WIN32
 static int lockmgr_cb( void **mutex, enum AVLockOp op )
 {
     if( !mutex )
@@ -119,8 +112,6 @@ static void ensure_ffmpeg_threadsafe( void )
 {
     InitOnceExecuteOnce( &g_ffmpeg_init_once, ffmpeg_init_once, NULL, NULL );
 }
-#elif defined(_WIN32)
-static void ensure_ffmpeg_threadsafe( void ) { }
 #else
 static void ensure_ffmpeg_threadsafe( void ) { }
 #endif
@@ -165,15 +156,12 @@ struct lsmas_handle_t
     int yuv420p8_scaler_inited;
     char preferred_decoder_names_buf[PREFERRED_DECODER_NAMES_BUFSIZE]; /* video */
     const char **preferred_decoder_names;
-    int prefer_hw_decoder; /* HOE variant expects an int* with stable lifetime */
     char preferred_audio_decoder_names_buf[PREFERRED_DECODER_NAMES_BUFSIZE];
     const char **preferred_audio_decoder_names;
     lsmas_video_info_t info;
-#if !LSMAS_LSW_VARIANT_HOE
     lsmas_dovi_track dovi;
     int has_stream_display_matrix;
     int32_t stream_display_matrix[9];
-#endif
     int has_repeat_duplicates;
     lsmas_audio_info_t audio_info;
     int audio_info_valid;
@@ -188,9 +176,7 @@ struct lsmas_handle_t
 struct lsmas_video_frame_t
 {
     AVFrame *frame;
-#if !LSMAS_LSW_VARIANT_HOE
     lsmas_dovi_metadata_t *dovi;
-#endif
 };
 
 static int trace_enabled( void )
@@ -816,20 +802,9 @@ LSMAS_NATIVE_API char *lsmas_probe_streams_json_utf8( const char *file_path_utf8
             if( sbuf_append_i64( &b, (int64_t)par->sample_rate ) != 0 ) goto oom;
             if( APPEND_LIT( &b, ",\"channels\":" ) != 0 ) goto oom;
 
-#if LSMAS_LSW_VARIANT_HOE
-            if( sbuf_append_i64( &b, (int64_t)par->ch_layout.nb_channels ) != 0 ) goto oom;
-            if( APPEND_LIT( &b, ",\"channel_layout\":" ) != 0 ) goto oom;
-            {
-                uint64_t mask = 0;
-                if( par->ch_layout.order == AV_CHANNEL_ORDER_NATIVE )
-                    mask = (uint64_t)par->ch_layout.u.mask;
-                if( sbuf_append_u64( &b, mask ) != 0 ) goto oom;
-            }
-#else
             if( sbuf_append_i64( &b, (int64_t)par->channels ) != 0 ) goto oom;
             if( APPEND_LIT( &b, ",\"channel_layout\":" ) != 0 ) goto oom;
             if( sbuf_append_u64( &b, (uint64_t)par->channel_layout ) != 0 ) goto oom;
-#endif
         }
 
         if( APPEND_LIT( &b, "}" ) != 0 ) goto oom;
@@ -865,11 +840,10 @@ static int has_repeat_duplicates( const lwlibav_video_output_handler_t *vohp, ui
     return 0;
 }
 
-static int update_info( lsmas_handle_t *h, int requested_repeat_mode, const lwlibav_option_t *opt )
+static int update_info( lsmas_handle_t *h, int repeat_mode )
 {
     int64_t fps_num = 25;
     int64_t fps_den = 1;
-    const int repeat_mode = LSMAS_LSW_VARIANT_HOE ? requested_repeat_mode : opt->apply_repeat_flag;
     lwlibav_video_setup_timestamp_info( &h->lwh, h->vdhp, h->vohp, &fps_num, &fps_den, repeat_mode );
     h->info.width      = h->vohp->output_width;
     h->info.height     = h->vohp->output_height;
@@ -926,37 +900,6 @@ static int update_info( lsmas_handle_t *h, int requested_repeat_mode, const lwli
     h->info.fps_den    = (int32_t)fps_den;
     return 0;
 }
-
-#if LSMAS_LSW_VARIANT_HOE
-static int choose_best_video_stream_index_utf8( const char *file_path_utf8 )
-{
-    AVFormatContext *fmt = NULL;
-    if( avformat_open_input( &fmt, file_path_utf8, NULL, NULL ) < 0 )
-        return -1;
-
-    (void)avformat_find_stream_info( fmt, NULL );
-    int best = -1;
-    int64_t best_score = INT64_MIN;
-    for( unsigned i = 0; i < fmt->nb_streams; i++ )
-    {
-        const AVStream *st = fmt->streams[i];
-        if( !st || !st->codecpar || st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO )
-            continue;
-        int64_t w = FFMAX( st->codecpar->width, 0 );
-        int64_t h = FFMAX( st->codecpar->height, 0 );
-        int64_t score = w * h;
-        if( st->disposition & AV_DISPOSITION_DEFAULT )
-            score += INT64_C(1000000000000);
-        if( score > best_score )
-        {
-            best_score = score;
-            best = st->index;
-        }
-    }
-    avformat_close_input( &fmt );
-    return best;
-}
-#endif
 
 static AVStream *get_selected_stream( lsmas_handle_t *h, char **error_message )
 {
@@ -1025,79 +968,6 @@ static lsmas_rational32_t to_rational32( AVRational r )
     return o;
 }
 
-static float rational_to_float( AVRational r )
-{
-    return r.den ? (float)r.num / (float)r.den : 0.0f;
-}
-
-#if LSMAS_LSW_VARIANT_HOE
-static int dovi_range_contains( size_t total, size_t offset, size_t size )
-{
-    return offset <= total && total - offset >= size;
-}
-
-static void fill_dovi_reshape_component(
-    lsmas_dovi_reshape_component_t *dst,
-    const AVDOVIReshapingCurve *src,
-    const AVDOVIRpuDataHeader *header )
-{
-    if( !dst || !src || !header )
-        return;
-
-    memset( dst, 0, sizeof(*dst) );
-
-    uint8_t num_pivots = src->num_pivots;
-    if( num_pivots > 9 )
-        num_pivots = 9;
-    dst->num_pivots = num_pivots;
-
-    int bl_bit_depth = header->bl_bit_depth > 0 ? header->bl_bit_depth : 12;
-    if( bl_bit_depth > 30 )
-        bl_bit_depth = 12;
-    float pivot_scale = 1.0f / (float)((1u << bl_bit_depth) - 1u);
-    for( int i = 0; i < num_pivots; i++ )
-        dst->pivots[i] = pivot_scale * (float)src->pivots[i];
-
-    int coef_log2_denom = header->coef_log2_denom;
-    if( coef_log2_denom < 0 || coef_log2_denom > 30 )
-        coef_log2_denom = 0;
-    float coeff_scale = 1.0f / (float)(1u << coef_log2_denom);
-    int pieces = num_pivots > 0 ? num_pivots - 1 : 0;
-    if( pieces > 8 )
-        pieces = 8;
-
-    for( int i = 0; i < pieces; i++ )
-    {
-        dst->method[i] = (uint8_t)src->mapping_idc[i];
-        switch( src->mapping_idc[i] )
-        {
-            case AV_DOVI_MAPPING_POLYNOMIAL:
-                for( int k = 0; k < 3; k++ )
-                    dst->poly_coeffs[i][k] = k <= src->poly_order[i]
-                        ? coeff_scale * (float)src->poly_coef[i][k]
-                        : 0.0f;
-                break;
-            case AV_DOVI_MAPPING_MMR:
-            {
-                uint8_t mmr_order = src->mmr_order[i];
-                if( mmr_order > 3 )
-                    mmr_order = 3;
-                dst->mmr_order[i] = mmr_order;
-                dst->mmr_constant[i] = coeff_scale * (float)src->mmr_constant[i];
-                for( int j = 0; j < mmr_order; j++ )
-                {
-                    for( int k = 0; k < 7; k++ )
-                        dst->mmr_coeffs[i][j][k] = coeff_scale * (float)src->mmr_coef[i][j][k];
-                }
-                break;
-            }
-            default:
-                break;
-        }
-    }
-}
-#endif
-
 static int div_round_up_i32( int value, int divisor )
 {
     if( divisor <= 1 )
@@ -1123,14 +993,6 @@ static int side_data_type_to_avframe_type( lsmas_video_frame_side_data_type_t ty
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 25, 100)
         case LSMAS_FRAME_SIDE_DATA_DYNAMIC_HDR_PLUS:
             *out_type = AV_FRAME_DATA_DYNAMIC_HDR_PLUS;
-            return 1;
-#endif
-#if LSMAS_LSW_VARIANT_HOE
-        case LSMAS_FRAME_SIDE_DATA_DOVI_METADATA:
-            *out_type = AV_FRAME_DATA_DOVI_METADATA;
-            return 1;
-        case LSMAS_FRAME_SIDE_DATA_DOVI_RPU:
-            *out_type = AV_FRAME_DATA_DOVI_RPU_BUFFER;
             return 1;
 #endif
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 61, 100)
@@ -1271,13 +1133,8 @@ static void fill_frame_props_from_avframe( const AVFrame *frame, lsmas_video_fra
     out_props->color_trc       = (int32_t)frame->color_trc;
     out_props->chroma_location = (int32_t)frame->chroma_location;
     out_props->field_order     = -1;
-#if LSMAS_LSW_VARIANT_HOE
-    out_props->interlaced_frame = (int32_t)((frame->flags & AV_FRAME_FLAG_INTERLACED) != 0);
-    out_props->top_field_first  = (int32_t)((frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0);
-#else
     out_props->interlaced_frame = (int32_t)frame->interlaced_frame;
     out_props->top_field_first  = (int32_t)frame->top_field_first;
-#endif
     out_props->repeat_pict = frame->repeat_pict;
 
 #if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(56, 60, 100)
@@ -1466,15 +1323,8 @@ static int64_t resampled_audio_length( int64_t input_count, int input_rate, int 
     if( capacity64 > INT_MAX )
         return -1;
     SwrContext *swr = NULL;
-#if LSMAS_LSW_VARIANT_HOE
-    AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-    if( swr_alloc_set_opts2( &swr, &mono, AV_SAMPLE_FMT_FLT, output_rate,
-                            &mono, AV_SAMPLE_FMT_FLT, input_rate, 0, NULL ) < 0 )
-        return -1;
-#else
     swr = swr_alloc_set_opts( NULL, AV_CH_LAYOUT_MONO, AV_SAMPLE_FMT_FLT, output_rate,
                              AV_CH_LAYOUT_MONO, AV_SAMPLE_FMT_FLT, input_rate, 0, NULL );
-#endif
     if( !swr || swr_init( swr ) < 0 )
     {
         swr_free( &swr );
@@ -1537,9 +1387,7 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     return output_count;
 }
 
-#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 6
-#error HOE builds require the combined audio stream selection patch
-#elif !LSMAS_LSW_VARIANT_HOE && LSMAS_AKARIN_AUDIO_READ_CONTRACT < 4
+#if LSMAS_AKARIN_AUDIO_READ_CONTRACT < 4
 #error Akarin builds require the seek-aware audio read contract dependency patch
 #endif
 
@@ -1760,25 +1608,6 @@ static int setup_audio_rendering( lsmas_handle_t *h, const lsmas_audio_open_opti
         return -1;
     }
 
-#if LSMAS_LSW_VARIANT_HOE
-    if( ctx->ch_layout.nb_channels == 0 )
-    {
-        /* Be conservative: assume mono if layout is missing. */
-        av_channel_layout_default( &ctx->ch_layout, 1 );
-    }
-
-    if( aohp->output_channel_layout.nb_channels == 0 )
-        av_channel_layout_copy( &aohp->output_channel_layout, &ctx->ch_layout );
-
-    if( opt_in && opt_in->channel_layout != 0 )
-    {
-        av_channel_layout_uninit( &aohp->output_channel_layout );
-        av_channel_layout_from_mask( &aohp->output_channel_layout, (uint64_t)opt_in->channel_layout );
-    }
-
-    if( aohp->output_channel_layout.nb_channels == 0 )
-        av_channel_layout_default( &aohp->output_channel_layout, ctx->ch_layout.nb_channels > 0 ? ctx->ch_layout.nb_channels : 1 );
-#else
     if( ctx->channel_layout == 0 )
         ctx->channel_layout = av_get_default_channel_layout( ctx->channels );
 
@@ -1788,7 +1617,6 @@ static int setup_audio_rendering( lsmas_handle_t *h, const lsmas_audio_open_opti
         aohp->output_channel_layout = opt_in->channel_layout;
     if( aohp->output_channel_layout == 0 )
         aohp->output_channel_layout = av_get_default_channel_layout( ctx->channels > 0 ? ctx->channels : 1 );
-#endif
 
     if( aohp->output_sample_rate <= 0 )
         aohp->output_sample_rate = ctx->sample_rate;
@@ -1805,15 +1633,9 @@ static int setup_audio_rendering( lsmas_handle_t *h, const lsmas_audio_open_opti
     aohp->s24_output = 0;
     aohp->output_bits_per_sample = av_get_bytes_per_sample( out_fmt ) * 8;
 
-#if LSMAS_LSW_VARIANT_HOE
-    int output_channels = aohp->output_channel_layout.nb_channels;
-    if( output_channels <= 0 )
-        output_channels = ctx->ch_layout.nb_channels > 0 ? ctx->ch_layout.nb_channels : 1;
-#else
     int output_channels = av_get_channel_layout_nb_channels( aohp->output_channel_layout );
     if( output_channels <= 0 )
         output_channels = ctx->channels > 0 ? ctx->channels : 1;
-#endif
     aohp->output_block_align = output_channels * av_get_bytes_per_sample( out_fmt );
 
     /* Set up resampler. */
@@ -1826,28 +1648,16 @@ static int setup_audio_rendering( lsmas_handle_t *h, const lsmas_audio_open_opti
         return -1;
     }
 
-#if LSMAS_LSW_VARIANT_HOE
-    if( update_resampler_configuration( aohp->swr_ctx,
-                                        &aohp->output_channel_layout, aohp->output_sample_rate, aohp->output_sample_format,
-                                        &ctx->ch_layout,             ctx->sample_rate,         ctx->sample_fmt,
-                                        &aohp->input_planes, &aohp->input_block_align ) < 0 )
-#else
     if( update_resampler_configuration( aohp->swr_ctx,
                                         aohp->output_channel_layout, aohp->output_sample_rate, aohp->output_sample_format,
                                         ctx->channel_layout,           ctx->sample_rate,           ctx->sample_fmt,
                                         &aohp->input_planes, &aohp->input_block_align ) < 0 )
-#endif
     {
         set_last_error( h, "Failed to initialize audio resampler (swr_init)." );
         return -1;
     }
 
-#if LSMAS_LSW_VARIANT_HOE
-    av_channel_layout_uninit( &aohp->input_channel_layout );
-    av_channel_layout_copy( &aohp->input_channel_layout, &ctx->ch_layout );
-#else
     aohp->input_channel_layout = ctx->channel_layout;
-#endif
     aohp->input_sample_rate    = ctx->sample_rate;
     aohp->input_sample_format  = ctx->sample_fmt;
     aohp->output_sample_offset = 0;
@@ -1905,20 +1715,10 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     if( h->lwh.av_gap && ctx && ctx->sample_rate > 0 && h->aohp->output_sample_rate != ctx->sample_rate )
         h->lwh.av_gap = av_rescale_rnd( h->lwh.av_gap, h->aohp->output_sample_rate, ctx->sample_rate, AV_ROUND_UP );
 
-
-#if LSMAS_LSW_VARIANT_HOE
-    int channels = h->aohp->output_channel_layout.nb_channels;
-    if( channels <= 0 )
-        channels = (ctx && ctx->ch_layout.nb_channels > 0) ? ctx->ch_layout.nb_channels : 1;
-    uint64_t channel_layout_mask = 0;
-    if( h->aohp->output_channel_layout.order == AV_CHANNEL_ORDER_NATIVE )
-        channel_layout_mask = (uint64_t)h->aohp->output_channel_layout.u.mask;
-#else
     int channels = av_get_channel_layout_nb_channels( h->aohp->output_channel_layout );
     if( channels <= 0 )
         channels = (ctx && ctx->channels > 0) ? ctx->channels : 1;
     uint64_t channel_layout_mask = (uint64_t)h->aohp->output_channel_layout;
-#endif
 
     h->audio_info_valid = 1;
     memset( &h->audio_info, 0, sizeof(h->audio_info) );
@@ -1944,7 +1744,6 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     return 0;
 }
 
-#if !LSMAS_LSW_VARIANT_HOE
 int lsmas_dovi_open_input( AVFormatContext **format, const char *path, lw_log_handler_t *log )
 {
     /* The legacy libavcodec probe shares the same codec-open lock as LWI creation. */
@@ -1953,27 +1752,21 @@ int lsmas_dovi_open_input( AVFormatContext **format, const char *path, lw_log_ha
     open_lock_leave();
     return rc < 0 ? AVERROR_INVALIDDATA : 0;
 }
-#endif
 
 static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, char **error_message )
 {
-#if LSMAS_LSW_VARIANT_HOE
-    (void)opt;
-#else
     int setup = lsmas_dovi_setup( &h->dovi, h->vdhp, opt );
     if( setup < 0 )
     {
         set_av_error_message( error_message, setup, "Could not initialize Dolby Vision frame metadata" );
         return -1;
     }
-#endif
     int rc = lwlibav_video_find_first_valid_frame( h->vdhp );
     if( rc < 0 )
     {
         set_error_message( error_message, h->last_error ? h->last_error : "Failed to find the first valid video frame." );
         return -1;
     }
-#if !LSMAS_LSW_VARIANT_HOE
     /* FFmpeg 4.4 keeps the MOV display transform on the stream. Cache it for
        native frames whose decoder does not supply a picture-specific matrix. */
     const AVStream *stream = h->vdhp->format->streams[h->vdhp->stream_index];
@@ -1987,7 +1780,6 @@ static int prepare_first_video_frame( lsmas_handle_t *h, lwlibav_option_t *opt, 
     rc = lsmas_dovi_prepare( &h->dovi, h->vdhp, h->lwh.file_path, g_tls_progress_cb, g_tls_progress_userdata );
     if( rc < 0 )
         set_av_error_message( error_message, rc, "Could not prepare Dolby Vision frame metadata" );
-#endif
     return rc;
 }
 
@@ -1996,20 +1788,8 @@ static int strict_repeat_failed( const lsmas_handle_t *h, int requested_mode, co
     const lwlibav_video_output_handler_t *vohp = h->vohp;
     if( requested_mode != 1 || !vohp->repeat_requested )
         return 0;
-#if !LSMAS_LSW_VARIANT_HOE
     /* Akarin clears apply_repeat_flag during indexing when forced FPS takes precedence. */
     return vohp->frame_count == 0 || (opt->apply_repeat_flag == 1 && !vohp->repeat_control);
-#else
-    /* A raw demuxer can synthesize timestamps for CFR conversion even when
-       the input has no timeline. Strict repeat then requires an actual repeat order. */
-    if( h->lwh.raw_demuxer && !vohp->repeat_control )
-        return 1;
-    if( vohp->repeat_control || vohp->vfr2cfr )
-        return vohp->frame_count == 0;
-
-    /* A single timestamped picture has no interval to convert. Keep its source PTS. */
-    return !(opt->vfr2cfr.active && h->vdhp->frame_count == 1 && (h->vdhp->lw_seek_flags & SEEK_PTS_BASED));
-#endif
 }
 
 LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
@@ -2083,17 +1863,10 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     }
     h->preferred_decoder_names = lw_tokenize_string( h->preferred_decoder_names_buf, ',', NULL );
     lwlibav_video_set_preferred_decoder_names( h->vdhp, h->preferred_decoder_names );
-#if LSMAS_LSW_VARIANT_HOE
-    h->prefer_hw_decoder = (int)CLIP_VALUE( opt_in.prefer_hw, 0, 3 );
-    lwlibav_video_set_prefer_hw_decoder( h->vdhp, &h->prefer_hw_decoder );
-#else
     lwlibav_video_set_prefer_hw_decoder( h->vdhp, (int)CLIP_VALUE( opt_in.prefer_hw, 0, 3 ) );
-#endif
     lwlibav_video_set_seek_mode( h->vdhp, (int)CLIP_VALUE( opt_in.seek_mode, 0, 2 ) );
     lwlibav_video_set_forward_seek_threshold( h->vdhp, (uint32_t)CLIP_VALUE( opt_in.seek_threshold, 1, 999 ) );
-#if !LSMAS_LSW_VARIANT_HOE
     lwlibav_video_set_soft_reset( h->vdhp, (int)CLIP_VALUE( opt_in.soft_reset, 0, 1 ) );
-#endif
     lwlibav_video_set_log_handler( h->vdhp, &lh );
     lwlibav_audio_set_log_handler( h->adhp, &lh );
 
@@ -2104,11 +1877,9 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     opt.av_sync           = 0;
     opt.no_create_index   = !opt_in.cache_index;
     opt.index_file_path   = opt_in.cachefile;
-#if !LSMAS_LSW_VARIANT_HOE
     opt.video_observer = &h->dovi;
     opt.select_video = lsmas_dovi_select;
     opt.observe_packet = lsmas_dovi_collect;
-#endif
     opt.force_video       = (opt_in.stream_index >= 0);
     opt.force_video_index = (opt_in.stream_index >= 0) ? opt_in.stream_index : -1;
     opt.force_audio       = 0;
@@ -2223,7 +1994,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_video_open_utf8(
     lwlibav_video_force_seek( h->vdhp );
     TRACE( "lsmasnative: video_force_seek ok" );
     TRACE( "lsmasnative: update_info start" );
-    update_info( h, requested_repeat_mode, &opt );
+    update_info( h, opt.apply_repeat_flag );
     TRACE( "lsmasnative: update_info ok" );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
@@ -2350,17 +2121,10 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     h->preferred_audio_decoder_names = lw_tokenize_string( h->preferred_audio_decoder_names_buf, ',', NULL );
     lwlibav_audio_set_preferred_decoder_names( h->adhp, h->preferred_audio_decoder_names );
 
-#if LSMAS_LSW_VARIANT_HOE
-    h->prefer_hw_decoder = (int)CLIP_VALUE( vopt_in.prefer_hw, 0, 3 );
-    lwlibav_video_set_prefer_hw_decoder( h->vdhp, &h->prefer_hw_decoder );
-#else
     lwlibav_video_set_prefer_hw_decoder( h->vdhp, (int)CLIP_VALUE( vopt_in.prefer_hw, 0, 3 ) );
-#endif
     lwlibav_video_set_seek_mode( h->vdhp, (int)CLIP_VALUE( vopt_in.seek_mode, 0, 2 ) );
     lwlibav_video_set_forward_seek_threshold( h->vdhp, (uint32_t)CLIP_VALUE( vopt_in.seek_threshold, 1, 999 ) );
-#if !LSMAS_LSW_VARIANT_HOE
     lwlibav_video_set_soft_reset( h->vdhp, (int)CLIP_VALUE( vopt_in.soft_reset, 0, 1 ) );
-#endif
     lwlibav_video_set_log_handler( h->vdhp, &lh );
     lwlibav_audio_set_log_handler( h->adhp, &lh );
 
@@ -2371,11 +2135,9 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     opt.av_sync           = aopt_in.av_sync ? 1 : 0;
     opt.no_create_index   = !vopt_in.cache_index;
     opt.index_file_path   = vopt_in.cachefile;
-#if !LSMAS_LSW_VARIANT_HOE
     opt.video_observer = &h->dovi;
     opt.select_video = lsmas_dovi_select;
     opt.observe_packet = lsmas_dovi_collect;
-#endif
     opt.force_video       = (vopt_in.stream_index >= 0);
     opt.force_video_index = (vopt_in.stream_index >= 0) ? vopt_in.stream_index : -1;
     opt.force_audio       = (aopt_in.stream_index >= 0);
@@ -2387,19 +2149,6 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     opt.vfr2cfr.active    = (vopt_in.fpsnum > 0 && vopt_in.fpsden > 0) ? 1 : 0;
     opt.vfr2cfr.fps_num   = (uint32_t)vopt_in.fpsnum;
     opt.vfr2cfr.fps_den   = (uint32_t)vopt_in.fpsden;
-
-#if LSMAS_LSW_VARIANT_HOE
-    opt.combined_av = 1;
-    if( !opt.force_video )
-    {
-        int best_v = choose_best_video_stream_index_utf8( file_path_utf8 );
-        if( best_v >= 0 )
-        {
-            opt.force_video = 1;
-            opt.force_video_index = best_v;
-        }
-    }
-#endif
 
     progress_indicator_t indicator = { 0 };
     lsmas_progress_handler_t php = { 0 };
@@ -2427,19 +2176,6 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
 
     /* Video provider init */
     lwlibav_video_set_log_handler( h->vdhp, &lh );
-
-#if LSMAS_LSW_VARIANT_HOE
-    /* HOE: Best-effort auto stream selection fallback for AV-open.
-       In some cases, .lwi parsing can leave stream_index unset when used in this combined path. */
-    if( h->vdhp && h->vohp && h->vdhp->frame_count == 0 && h->vohp->frame_count > 0 )
-        h->vdhp->frame_count = h->vohp->frame_count;
-    if( vopt_in.stream_index < 0 && h->vdhp->stream_index < 0 )
-    {
-        int best_v = choose_best_video_stream_index_utf8( file_path_utf8 );
-        if( best_v >= 0 )
-            h->vdhp->stream_index = best_v;
-    }
-#endif
 
     TRACE( "lsmasnative: get_desired_track (video) start" );
     open_lock_enter();
@@ -2501,7 +2237,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_av_open_utf8(
     }
 
     lwlibav_video_force_seek( h->vdhp );
-    update_info( h, requested_repeat_mode, &opt );
+    update_info( h, opt.apply_repeat_flag );
     init_rgba_scaler_if_needed( h );
     init_gray8_scaler_if_needed( h );
 
@@ -2682,20 +2418,10 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_audio_open_utf8(
     if( h->lwh.av_gap && ctx && ctx->sample_rate > 0 && h->aohp->output_sample_rate != ctx->sample_rate )
         h->lwh.av_gap = av_rescale_rnd( h->lwh.av_gap, h->aohp->output_sample_rate, ctx->sample_rate, AV_ROUND_UP );
 
-
-#if LSMAS_LSW_VARIANT_HOE
-    int channels = h->aohp->output_channel_layout.nb_channels;
-    if( channels <= 0 )
-        channels = (ctx && ctx->ch_layout.nb_channels > 0) ? ctx->ch_layout.nb_channels : 1;
-    uint64_t channel_layout_mask = 0;
-    if( h->aohp->output_channel_layout.order == AV_CHANNEL_ORDER_NATIVE )
-        channel_layout_mask = (uint64_t)h->aohp->output_channel_layout.u.mask;
-#else
     int channels = av_get_channel_layout_nb_channels( h->aohp->output_channel_layout );
     if( channels <= 0 )
         channels = (ctx && ctx->channels > 0) ? ctx->channels : 1;
     uint64_t channel_layout_mask = (uint64_t)h->aohp->output_channel_layout;
-#endif
 
     h->audio_info_valid = 1;
     memset( &h->audio_info, 0, sizeof(h->audio_info) );
@@ -2871,9 +2597,7 @@ LSMAS_NATIVE_API void lsmas_video_close( lsmas_handle_t *handle )
     if( !handle )
         return;
 
-#if !LSMAS_LSW_VARIANT_HOE
     lsmas_dovi_close( &handle->dovi );
-#endif
     if( handle->preferred_decoder_names )
         lw_free( handle->preferred_decoder_names );
     handle->preferred_decoder_names = NULL;
@@ -2974,28 +2698,7 @@ static uint8_t *get_stream_side_data_compat( const AVStream *st, enum AVPacketSi
     if( !st || !size )
         return NULL;
 
-#if LSMAS_LSW_VARIANT_HOE
-    if( !st->codecpar )
-    {
-        *size = 0;
-        return NULL;
-    }
-    const AVPacketSideData *sd = av_packet_side_data_get( st->codecpar->coded_side_data, st->codecpar->nb_coded_side_data, type );
-    if( !sd )
-    {
-        *size = 0;
-        return NULL;
-    }
-    if( sd->size > (size_t)INT_MAX )
-    {
-        *size = 0;
-        return NULL;
-    }
-    *size = (int)sd->size;
-    return sd->data;
-#else
     return av_stream_get_side_data( st, type, size );
-#endif
 }
 
 LSMAS_NATIVE_API int lsmas_video_get_stream_mastering_display_metadata( lsmas_handle_t *handle, lsmas_mastering_display_metadata_t *out_metadata, char **error_message )
@@ -3173,13 +2876,8 @@ LSMAS_NATIVE_API int lsmas_video_get_frame_props( lsmas_handle_t *handle, int32_
         return -1;
     }
 
-#if LSMAS_LSW_VARIANT_HOE
-    out_props->interlaced_frame = (int32_t)((av_frame->flags & AV_FRAME_FLAG_INTERLACED) != 0);
-    out_props->top_field_first  = (int32_t)((av_frame->flags & AV_FRAME_FLAG_TOP_FIELD_FIRST) != 0);
-#else
     out_props->interlaced_frame = (int32_t)av_frame->interlaced_frame;
     out_props->top_field_first  = (int32_t)av_frame->top_field_first;
-#endif
 
     AVRational sar = av_frame->sample_aspect_ratio;
     if( is_valid_rational( sar ) )
@@ -4015,7 +3713,6 @@ LSMAS_NATIVE_API int lsmas_video_acquire_avframe(
         return -1;
     }
 
-#if !LSMAS_LSW_VARIANT_HOE
     if( handle->has_stream_display_matrix && !av_frame_get_side_data( h->frame, AV_FRAME_DATA_DISPLAYMATRIX ) )
     {
         AVFrameSideData *matrix = av_frame_new_side_data( h->frame, AV_FRAME_DATA_DISPLAYMATRIX, sizeof(handle->stream_display_matrix) );
@@ -4045,7 +3742,6 @@ LSMAS_NATIVE_API int lsmas_video_acquire_avframe(
             return -1;
         }
     }
-#endif
     *out_frame = h;
     return 0;
 }
@@ -4075,9 +3771,7 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_props(
     }
 
     fill_frame_props_from_avframe( frame->frame, out_props );
-#if !LSMAS_LSW_VARIANT_HOE
     out_props->has_dovi_metadata = frame->dovi != NULL;
-#endif
     return 0;
 }
 
@@ -4177,12 +3871,10 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_side_data(
         return -1;
     }
 
-#if !LSMAS_LSW_VARIANT_HOE
     /* Akarin exposes the normalized projection through the typed getter. Its
        AVFrame contains neither FFmpeg's newer metadata layout nor raw RPU bytes. */
     if( type == LSMAS_FRAME_SIDE_DATA_DOVI_METADATA || type == LSMAS_FRAME_SIDE_DATA_DOVI_RPU )
         return 0;
-#endif
     enum AVFrameSideDataType av_type;
     if( !side_data_type_to_avframe_type( type, &av_type ) )
     {
@@ -4221,70 +3913,10 @@ LSMAS_NATIVE_API int lsmas_video_frame_get_dovi_metadata(
         return -1;
     }
 
-#if !LSMAS_LSW_VARIANT_HOE
     if( !frame->dovi )
         return 1;
     *out_metadata = *frame->dovi;
     return 0;
-#else
-    AVFrameSideData *sd = av_frame_get_side_data( frame->frame, AV_FRAME_DATA_DOVI_METADATA );
-    if( !sd || !sd->data )
-        return 1;
-    if( sd->size < sizeof(AVDOVIMetadata) )
-    {
-        set_error_message( error_message, "Dolby Vision metadata side data is too small." );
-        return -1;
-    }
-
-    const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
-    size_t total = sd->size;
-    if( !dovi_range_contains( total, metadata->header_offset, sizeof(AVDOVIRpuDataHeader) )
-        || !dovi_range_contains( total, metadata->mapping_offset, sizeof(AVDOVIDataMapping) )
-        || !dovi_range_contains( total, metadata->color_offset, sizeof(AVDOVIColorMetadata) ) )
-    {
-        set_error_message( error_message, "Dolby Vision metadata side data has invalid offsets." );
-        return -1;
-    }
-
-    const AVDOVIRpuDataHeader *header = av_dovi_get_header( metadata );
-    const AVDOVIDataMapping *mapping = av_dovi_get_mapping( metadata );
-    const AVDOVIColorMetadata *color = av_dovi_get_color( metadata );
-    if( !header || !mapping || !color )
-    {
-        set_error_message( error_message, "Dolby Vision metadata is incomplete." );
-        return -1;
-    }
-
-    out_metadata->disable_residual_flag = header->disable_residual_flag != 0;
-    out_metadata->bl_bit_depth = header->bl_bit_depth;
-    out_metadata->coefficient_log2_denom = header->coef_log2_denom;
-    if( !header->disable_residual_flag )
-        return 0;
-
-    out_metadata->valid = 1;
-    for( int i = 0; i < 3; i++ )
-        out_metadata->nonlinear_offset[i] = rational_to_float( color->ycc_to_rgb_offset[i] );
-    for( int i = 0; i < 9; i++ )
-    {
-        out_metadata->nonlinear[i] = rational_to_float( color->ycc_to_rgb_matrix[i] );
-        out_metadata->linear[i] = rational_to_float( color->rgb_to_lms_matrix[i] );
-    }
-    for( int c = 0; c < 3; c++ )
-        fill_dovi_reshape_component( &out_metadata->comp[c], &mapping->curves[c], header );
-
-    out_metadata->source_min_pq = (float)color->source_min_pq / 4095.0f;
-    out_metadata->source_max_pq = (float)color->source_max_pq / 4095.0f;
-
-    AVDOVIDmData *l1 = av_dovi_find_level( metadata, 1 );
-    if( l1 )
-    {
-        out_metadata->has_l1 = 1;
-        out_metadata->max_pq_y = (float)l1->l1.max_pq / 4095.0f;
-        out_metadata->avg_pq_y = (float)l1->l1.avg_pq / 4095.0f;
-    }
-
-    return 0;
-#endif
 }
 
 LSMAS_NATIVE_API void lsmas_video_release_frame( lsmas_video_frame_t *frame )
@@ -4293,9 +3925,7 @@ LSMAS_NATIVE_API void lsmas_video_release_frame( lsmas_video_frame_t *frame )
         return;
     if( frame->frame )
         av_frame_free( &frame->frame );
-#if !LSMAS_LSW_VARIANT_HOE
     av_free( frame->dovi );
-#endif
     free( frame );
 }
 

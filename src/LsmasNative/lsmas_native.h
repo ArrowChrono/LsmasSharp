@@ -610,8 +610,8 @@ LSMAS_NATIVE_API int lsmas_audio_get_info(
 );
 
 /* Reads interleaved PCM samples in the configured output format.
- * Patched Akarin and HOE builds exclude declared codec padding from the indexed timeline and
- * apply initial padding only when decoding from the stream start. MOV audio
+ * The Akarin build excludes declared codec padding from the indexed timeline and
+ * applies initial padding only when decoding from the stream start. MOV audio
  * endpoints remain valid after tail probes and seeks. The timeline includes
  * the actual resampler EOF output. API version describes interface compatibility;
  * use release/build metadata to identify the implementation and its fixes.

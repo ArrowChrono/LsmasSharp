@@ -30,6 +30,9 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test native build preparation
+        run: python3 scripts/test_native_build.py
+
       - name: Read pinned build inputs
         run: python3 scripts/build_akarin_native.py --github-env >> "$GITHUB_ENV"
 

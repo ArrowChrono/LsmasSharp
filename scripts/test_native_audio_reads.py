@@ -218,45 +218,6 @@ class NativeAudioReadTests(unittest.TestCase):
                 else:
                     original_index = snapshot
 
-    def test_hoe_direct_index_selects_default_audio_on_multitrack_media(self):
-        ffmpeg_repo = self.versions()["ffmpeg"]["git_url"].removesuffix(".git")
-        if ffmpeg_repo == "https://github.com/AkarinVS/FFmpeg":
-            self.skipTest("H-O index header and combined audio selection")
-        media = (self.directory / "two-tracks.mkv").resolve()
-        subprocess.run([ARGS.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=s=16x16:r=25:d=1",
-                        "-f", "lavfi", "-i", "anullsrc=r=96000:cl=mono", "-i", str(self.source),
-                        "-map", "0:v", "-map", "1:a", "-map", "2:a", "-disposition:a:0", "0",
-                        "-disposition:a:1", "default", "-c:v", "ffv1", "-c:a", "pcm_s16le", "-t", "1",
-                        str(media)], check=True, timeout=30)
-        index = media.with_suffix(media.suffix + ".lwi")
-        default = b"<DefaultAudioStreamIndex>+0000000002</DefaultAudioStreamIndex>"
-        unknown = b"<DefaultAudioStreamIndex>-0000000001</DefaultAudioStreamIndex>"
-        expected = [self.sample(i) for i in range(32)]
-        for requested in (-1, 1):
-            active = 2 if requested == -1 else 1
-            with self.opened_combined(media, requested, 1, cached=False) as handle:
-                self.assertEqual(expected if active == 2 else [0] * 32, self.checked_samples(handle, 0, 32))
-            contents = index.read_bytes()
-            header = contents.partition(b"<StreamInfo=")[0].splitlines()
-            with self.subTest(requested=requested, header="fresh"):
-                self.assertIn(f"<ActiveAudioStreamIndex>{active:+011d}</ActiveAudioStreamIndex>".encode(), header)
-                self.assertIn(default, header)
-            # A direct open must resolve the media path recorded inside a separately named index.
-            direct = index.rename(self.directory / f"tracks-{requested}.lwi")
-            for legacy in (False, True):
-                with self.subTest(requested=requested, legacy=legacy):
-                    if legacy:
-                        direct.write_bytes(contents.replace(default, unknown, 1))
-                    snapshot = direct.read_bytes(), direct.stat().st_mtime_ns
-                    with self.opened_combined(direct, -1, 1, cached=True) as handle:
-                        info = AudioInfo()
-                        error = c.c_void_p()
-                        self.assertEqual(0, self.native.lsmas_audio_get_info(handle, c.byref(info), c.byref(error)),
-                                         self.error_text(error))
-                        self.assertEqual(2, info.stream_index)
-                        self.assertEqual(expected, self.checked_samples(handle, 0, 32))
-                    self.assertEqual(snapshot, (direct.read_bytes(), direct.stat().st_mtime_ns))
-
     def test_positive_delay_padding_and_crossing_reads(self):
         media = self.make_delayed_media("positive-delay.mkv", 0, 0.24)
         with self.opened(media) as (handle, info):
@@ -633,7 +594,6 @@ class NativeAudioReadTests(unittest.TestCase):
             reference = self.checked_samples(handle, 0, info.total_samples)
 
         # Frame 4 makes Akarin seek to packet 3 with one frame of preroll.
-        # H-O indexes this stream as MP3 and needs six, so frame 9 does the same.
         for target in (3 * frame + 53, 8 * frame + 53):
             with self.opened(media, av_sync=0) as (handle, _):
                 for start, count in [(0, frame), (target, frame), (target + frame, 177),

@@ -2,12 +2,12 @@
 
 LsmasSharp is a .NET video/audio provider that ports the `LWLibavSource` and `LWLibavAudioSource` behavior from L-SMASH-Works into a standalone library. It does not require VapourSynth at runtime. The managed NuGet package is native-free; applications load `lsmasnative` explicitly when they need decoding.
 
-The native build currently targets Windows x64 and links against the FFmpeg `lsmas` fork used by L-SMASH-Works.
+The Windows x64 native build uses the Akarin forks of L-SMASH-Works and FFmpeg. The H-O backend, its build instructions and its submodule pins are archived on the `core/hoe` branch.
 
 ## Native audio read contract
 
-The Akarin and HOE builds exclude declared codec priming and
-trailing padding, preserve A/V alignment after that trim, and include the actual
+The Akarin build excludes declared codec priming and
+trailing padding, preserves A/V alignment after that trim, and includes the actual
 samples emitted when the output resampler drains at EOF. Reads outside this
 timeline still return successful silence. A decoder that cannot produce the
 requested in-range samples returns `-1`; discard the entire destination buffer
@@ -23,49 +23,13 @@ Returning to the first AAC packet reinitializes a previously used decoder:
 AAC flush alone preserves window history that can change retained priming
 samples. Middle seeks and sequential reads retain their usual decoder path.
 
-Each build applies its FFmpeg and L-SMASH-Works patches to private source copies.
-Both builds keep coded frame lengths in the on-disk index and apply gapless
+The build applies its FFmpeg and L-SMASH-Works patches to private source copies.
+The native library keeps coded frame lengths in the on-disk index and applies gapless
 metadata when opening it. For Ogg Vorbis, the first packet after each seek
 primes the overlap window. The final page's granule position sets the end
 of the decoded PCM.
-Both backends expose API 1.1.0.
+The native library exposes API 1.1.0.
 Use the native release, Git revision and build manifest to identify the audio fixes.
-
-## Reproducible HOE builds
-
-The `third_party/l-smash-works` submodule pins release `1310.0.0.0`
-(`7e65185d3f08`). Its nested FFmpeg submodule pins `39c24f36247f`; no second
-FFmpeg version setting is needed. Keep these source checkouts unchanged:
-maintained HOE and FFmpeg patches are applied to private build copies.
-
-Initialize the dependencies and build from the repository root:
-
-```powershell
-git submodule update --init --recursive
-python scripts/build_hoe_native.py
-```
-
-Install the exact Zig version declared at the top of `scripts/build_hoe_native.py`, Python
-3.10 or later, and Git. Windows also requires an Ubuntu 24.04 WSL distribution;
-GHA uses Ubuntu 24.04 with the same Python entry point and FFmpeg build script.
-The FFmpeg script downloads its MinGW tools and builds the pinned dav1d/zlib
-versions. Ubuntu security/package updates can still change the MinGW toolchain;
-this is a common source baseline and build recipe, not a bit-identical container.
-The default output is `artifacts/native/win-x64-hoe`. `scripts/build_win64.ps1`
-defaults to HOE and also builds the managed solution; explicit `-Variant AkarinVS`
-retains the separate legacy workflow.
-
-Use this one entry point for HOE. It checks the submodule pins, reuses or builds
-FFmpeg, prepares the patched HOE sources, then calls Zig. Tool versions and both
-patch paths are declared together in the Python script. The older Zig wrapper
-scripts serve the Akarin workflow; direct Zig builds require prepared HOE sources.
-
-The default command automatically reuses verified FFmpeg libraries. Only FFmpeg
-source, its patch, dav1d/zlib versions and the FFmpeg recipe invalidate that cache;
-HOE, xxHash, Zig and Native changes rebuild the DLL without rebuilding FFmpeg.
-`--skip-ffmpeg` requires a valid cache; `--rebuild-ffmpeg` forces a rebuild.
-The generated `build-manifest.json` records both patch hashes and the DLL hash.
-GHA calls the same entry point and tests the resulting DLL on Windows.
 
 Lossy decoder synthesis state can make independently sought PCM differ from a
 continuous decode, notably AAC perceptual noise substitution. This contract
@@ -80,10 +44,10 @@ A fresh `.lwi` collects in-band RPUs during the regular HEVC packet scan, includ
 
 ## Reproducible Akarin Windows x64 builds
 
-Run `python scripts/build_akarin_native.py --release` on Windows or Ubuntu 24.04. Use the same
-pinned Zig version as HOE, Python 3.10+, Git and a tar with zstd support. Current Windows and
-GitHub's Ubuntu runner include a compatible tar. On Windows the FFmpeg build uses Ubuntu in WSL.
-The Windows entry `scripts/build_win64.ps1 -Variant AkarinVS` also builds the managed solution.
+Run `python scripts/build_akarin_native.py --release` on Windows or Ubuntu 24.04.
+Install the Zig version pinned in `scripts/native_build_common.py`, Python 3.10+,
+Git and a tar with zstd support. On Windows the FFmpeg build uses Ubuntu in WSL.
+The Windows entry `scripts/build_win64.ps1` also builds the managed solution.
 
 The build pins Akarin L-SMASH-Works `024ac718` and FFmpeg `7cb67626`, applies the index
 observer and audio patches, and verifies the MSYS2 MinGW64 libdovi 3.4.0-1 package
@@ -102,7 +66,7 @@ After building the native DLL, run the following from the repository root with
 Python 3, FFmpeg and FFprobe on `PATH`:
 
 ```powershell
-python scripts/test_native_audio_reads.py --native-library artifacts/native/win-x64-hoe/lsmasnative.dll
+python scripts/test_native_audio_reads.py --native-library artifacts/native/win-x64/lsmasnative.dll
 ```
 
 The tests generate PCM, FLAC, MP3, AAC, Opus, Vorbis and delayed A/V media under
