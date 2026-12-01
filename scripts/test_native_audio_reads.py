@@ -42,6 +42,8 @@ class NativeAudioReadTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.native = c.CDLL(str(ARGS.native_library.resolve()))
+        cls.native.lsmas_get_versions_json_utf8.argtypes = [c.POINTER(c.c_void_p)]
+        cls.native.lsmas_get_versions_json_utf8.restype = c.c_void_p
         cls.native.lsmas_audio_open_utf8.argtypes = [c.c_char_p, c.POINTER(Options), c.POINTER(c.c_void_p)]
         cls.native.lsmas_audio_open_utf8.restype = c.c_void_p
         cls.native.lsmas_audio_get_info.argtypes = [c.c_void_p, c.POINTER(AudioInfo), c.POINTER(c.c_void_p)]
@@ -107,20 +109,21 @@ class NativeAudioReadTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual(expected, actual)
 
-    def test_api_version_metadata_matches_the_exported_abi(self):
-        version = self.native.lsmas_get_api_version()
-        self.assertEqual(0x010100, version)
-        self.native.lsmas_get_versions_json_utf8.argtypes = [c.POINTER(c.c_void_p)]
-        self.native.lsmas_get_versions_json_utf8.restype = c.c_void_p
+    def versions(self):
         error = c.c_void_p()
         value = self.native.lsmas_get_versions_json_utf8(c.byref(error))
         self.assertTrue(value, self.error_text(error))
         try:
-            info = json.loads(c.string_at(value))["lsmasnative"]
-            self.assertEqual(version, info["api_version"])
-            self.assertEqual(f"{version >> 16}.{(version >> 8) & 255}.{version & 255}", info["api_version_string"])
+            return json.loads(c.string_at(value))
         finally:
             self.native.lsmas_free(value)
+
+    def test_api_version_metadata_matches_the_exported_abi(self):
+        version = self.native.lsmas_get_api_version()
+        self.assertEqual(0x010100, version)
+        info = self.versions()["lsmasnative"]
+        self.assertEqual(version, info["api_version"])
+        self.assertEqual(f"{version >> 16}.{(version >> 8) & 255}.{version & 255}", info["api_version_string"])
 
     def test_random_and_sequential_reads_match_source(self):
         with self.opened(self.source) as (handle, info):
@@ -284,10 +287,13 @@ class NativeAudioReadTests(unittest.TestCase):
                     if any(value < 0 for value in reference):
                         self.assertTrue(any(value < 0 for value in samples), "Negative tone samples were lost")
 
-    def ffmpeg_samples(self, media, sample_rate, internal_float=False):
+    def ffmpeg_samples(self, media, sample_rate, internal_float=False, *, input_args=(), filters=()):
+        filters = list(filters)
+        if internal_float:
+            filters.append(f"aresample={sample_rate}:internal_sample_fmt=fltp")
         result = subprocess.run([
-            ARGS.ffmpeg, "-hide_banner", "-loglevel", "error", "-i", str(media),
-            *(["-af", f"aresample={sample_rate}:internal_sample_fmt=fltp"] if internal_float else []),
+            ARGS.ffmpeg, "-hide_banner", "-loglevel", "error", *input_args, "-i", str(media),
+            *(["-af", ",".join(filters)] if filters else []),
             "-ar", str(sample_rate), "-c:a", "pcm_s16le", "-f", "s16le", "-",
         ], check=True, capture_output=True, timeout=10)
         self.assertEqual(b"", result.stderr)
@@ -365,6 +371,79 @@ class NativeAudioReadTests(unittest.TestCase):
                     self.assertTrue(index.is_file())
                     if cached:
                         self.assertEqual(before, index.stat().st_mtime_ns)
+
+    def assert_pcm_read(self, handle, pcm, start, length):
+        actual = self.checked_samples(handle, start, length)
+        expected = pcm[start:start + length]
+        # Independent S16 conversions may differ in the last bit.
+        self.assertLessEqual(max((abs(a - b) for a, b in zip(actual, expected)), default=0), 1)
+        self.assertEqual([0] * (length - len(expected)), actual[len(expected):])
+
+    def test_ogg_vorbis_reads_match_decoded_windows(self):
+        for samples, page_duration in [(48624, None), (48624, 60000), (149616, None),
+                                       (1, None), (128, None), (129, None), (144, None), (704, None)]:
+            media = self.directory / f"vorbis-{samples}-{page_duration}.ogg"
+            subprocess.run([
+                ARGS.ffmpeg, "-v", "error", "-f", "lavfi", "-i", f"sine=sample_rate=48000,atrim=end_sample={samples}",
+                "-c:a", "libvorbis", *(["-page_duration", str(page_duration)] if page_duration else []), str(media),
+            ], check=True, timeout=10)
+            for rate in ((48000, 32000) if samples == 48624 else (48000,)):
+                index = media.with_suffix(f".{rate}.lwi")
+                # Keep any negative-time overlap window out of the PCM. Use the encoder
+                # input length before resampling instead of the demuxer's EOS discard.
+                pcm = self.ffmpeg_samples(media, rate, internal_float=True,
+                                          input_args=("-copyts", "-flags2", "+skip_manual"),
+                                          filters=("atrim=start_pts=0", f"atrim=end_sample={samples}"))
+                count = len(pcm)
+                self.assertEqual(samples * rate // 48000, count)
+                tail = min(64, count)
+                for cached in (False, True):
+                    with self.subTest(samples=samples, page_duration=page_duration, rate=rate, cached=cached):
+                        previous_mtime = index.stat().st_mtime_ns if cached else None
+                        with self.opened(media, sample_rate=rate, expected_format=(rate, 1, 2), cachefile=index) as (handle, info):
+                            self.assertEqual((count, 0, count), (info.decoded_samples, info.delay_samples, info.total_samples))
+                            reads = [(count - tail, tail + 19), (0, count), (count - tail, tail),
+                                     (count + 1, 17), (count // 2, 73), (0, 32)]
+                            if rate == 32000:
+                                # The seek preroll lands on a rounded frame boundary, one input sample into the frame.
+                                reads.append((1814, 57))
+                            for start, length in reads:
+                                with self.subTest(start=start, length=length):
+                                    self.assert_pcm_read(handle, pcm, start, length)
+                        if cached:
+                            self.assertEqual(previous_mtime, index.stat().st_mtime_ns)
+
+    def test_ogg_audio_ends_before_video(self):
+        # The audio EOS page lies outside the Ogg demuxer's stream duration probe.
+        for codec, page_duration, delay in [("libvorbis", 60000, 12000), ("libopus", 60000, 12000),
+                                            ("libvorbis", 9000000, 0), ("libopus", 9000000, 0)]:
+            media = self.directory / f"early-{codec}-eos-{page_duration}.ogv"
+            subprocess.run([
+                ARGS.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x128:r=25:d=6",
+                "-itsoffset", str(delay / 48000), "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000:duration=1.013",
+                "-c:v", "libvpx", "-deadline", "realtime", "-b:v", "512k", "-c:a", codec,
+                "-page_duration", str(page_duration), str(media),
+            ], check=True, timeout=10)
+            if codec == "libvorbis" and delay == 0:
+                pcm = self.ffmpeg_samples(media, 48000, input_args=("-copyts", "-flags2", "+skip_manual"),
+                                          filters=("atrim=start_pts=0", "atrim=end_sample=48624"))
+            else:
+                pcm = self.ffmpeg_samples(media, 48000)
+            self.assertEqual(48624, len(pcm))
+            timeline = [0] * delay + pcm
+            index = media.with_suffix(".lwi")
+            for cached in (False, True):
+                with self.subTest(codec=codec, page_duration=page_duration, cached=cached):
+                    with self.opened(media, cachefile=index) as (handle, info):
+                        self.assertEqual((len(pcm), delay, len(timeline)),
+                                         (info.decoded_samples, info.delay_samples, info.total_samples))
+                        if codec == "libvorbis":
+                            self.assert_pcm_read(handle, timeline, len(timeline) - 64, 83)
+                        else:
+                            tail = self.checked_samples(handle, len(timeline) - 128, 147)
+                            self.assert_signal_preserved(pcm[-128:], tail[:128], 48000)
+                            self.assertEqual([0] * 19, tail[128:])
+                        self.assert_pcm_read(handle, timeline, 0, len(timeline))
 
     def test_mpegts_mp2_early_byte_seek_matches_continuous_decode(self):
         # One MP2 frame per TS packet. The first PES has unspecified length, so

@@ -78,7 +78,7 @@ index 5029167..3bc8810 100644
                  aohp->request_length -= resampled_length;
                  aohp->output_sample_offset = 0;
 diff --git a/common/lwlibav_audio.c b/common/lwlibav_audio.c
-index 1d3754c..c967f71 100644
+index 1d3754c..b6043ac 100644
 --- a/common/lwlibav_audio.c
 +++ b/common/lwlibav_audio.c
 @@ -30,6 +30,7 @@ extern "C"
@@ -117,7 +117,7 @@ index 1d3754c..c967f71 100644
          resampled_sample_count = output_sample_rate == current_sample_rate || pcm_sample_count == 0
                                 ? pcm_sample_count
                                 : (pcm_sample_count * output_sample_rate - 1) / current_sample_rate + 1;
-@@ -289,21 +289,54 @@ static int find_start_audio_frame
+@@ -289,21 +289,58 @@ static int find_start_audio_frame
          ++frame_number;
      } while( frame_number <= adhp->frame_count );
      *start_offset = start_frame_pos - current_frame_pos;
@@ -137,6 +137,10 @@ index 1d3754c..c967f71 100644
 -            *start_offset += (uint64_t)frame_list[--frame_number].length;
 +        int config = frame_list[frame_number].extradata_index;
 +        enum AVCodecID codec = adhp->exh.entries[config].codec_id;
++        /* After a Vorbis flush the first packet builds the overlap window and
++         * emits no PCM, so its length does not contribute to the seek offset. */
++        if( codec == AV_CODEC_ID_VORBIS && !strcmp( adhp->format->iformat->name, "ogg" ) )
++            return frame_list[frame_number - 1].extradata_index == config ? frame_number - 1 : frame_number;
 +        const AVCodecDescriptor *desc = avcodec_descriptor_get( codec );
 +        int64_t preroll = adhp->ctx->seek_preroll;
 +        if( codec == AV_CODEC_ID_OPUS )
@@ -181,11 +185,12 @@ index 1d3754c..c967f71 100644
  static inline void make_decodable_packet
  (
      AVPacket *alt_pkt,
-@@ -327,6 +360,23 @@ static uint32_t get_audio_rap
+@@ -327,6 +364,24 @@ static uint32_t get_audio_rap
          --rap_number;
      if( rap_number == 0 )
          rap_number = 1;
-+    if( adhp->ctx->codec_id == AV_CODEC_ID_OPUS && !strcmp( adhp->format->iformat->name, "ogg" ) )
++    enum AVCodecID codec = adhp->ctx->codec_id;
++    if( (codec == AV_CODEC_ID_OPUS || codec == AV_CODEC_ID_VORBIS) && !strcmp( adhp->format->iformat->name, "ogg" ) )
 +    {
 +        /* An Ogg seek lands on a page. Enter the EOS page sequentially so the
 +         * running DTS includes the packets preceding its final granule. */
@@ -205,7 +210,7 @@ index 1d3754c..c967f71 100644
      return rap_number;
  }
  
-@@ -348,7 +398,7 @@ static uint32_t shift_current_frame_number_pos
+@@ -348,7 +403,7 @@ static uint32_t shift_current_frame_number_pos
      }
      else
      {
@@ -214,7 +219,13 @@ index 1d3754c..c967f71 100644
          if( i == 0 )
              return 0;
      }
-@@ -446,7 +496,7 @@ retry_seek:;
+@@ -442,11 +497,13 @@ retry_seek:;
+         {
+             /* Actual decoding to establish stability of subsequent decoding. */
+             AVPacket *alter_pkt = &adhp->alter_packet;
++            if( set_indexed_padding( adhp, pkt, i - 1 ) < 0 )
++                return 0;
+             make_decodable_packet( alter_pkt, pkt );
              no_output_audio_decoding( adhp->ctx, alter_pkt, picture );
          }
          if( lwlibav_get_av_frame( adhp->format, adhp->stream_index, i, pkt ) )
@@ -223,16 +234,25 @@ index 1d3754c..c967f71 100644
          if( !match && error_count <= MAX_ERROR_COUNT )
          {
              /* Shift the current frame number in order to match file offset, PTS or DTS
-@@ -478,6 +528,8 @@ retry_seek:;
+@@ -478,12 +535,17 @@ retry_seek:;
              }
              match = 1;
          }
-+        if( set_indexed_padding( adhp, pkt, i ) < 0 )
-+            return 0;
          ++i;
      }
      return rap_number;
-@@ -532,6 +584,15 @@ uint64_t lwlibav_audio_get_pcm_samples
+ #undef MAX_ERROR_COUNT
+ }
+ 
++int lwlibav_audio_get_last_packet( lwlibav_audio_decode_handler_t *adhp, AVPacket *pkt )
++{
++    return seek_audio( adhp, adhp->frame_count, 0, pkt, NULL ) ? 0 : -1;
++}
++
+ uint64_t lwlibav_audio_get_pcm_samples
+ (
+     lwlibav_audio_decode_handler_t *adhp,
+@@ -532,6 +594,15 @@ uint64_t lwlibav_audio_get_pcm_samples
              aohp->request_length -= silence_length;
              start_frame_pos = 0;
          }
@@ -248,19 +268,19 @@ index 1d3754c..c967f71 100644
          frame_number = find_start_audio_frame( adhp, aohp->output_sample_rate, start_frame_pos, &aohp->output_sample_offset );
  retry_seek:
          av_packet_unref( pkt );
-@@ -558,8 +619,11 @@ retry_seek:
+@@ -558,8 +629,11 @@ retry_seek:
              lwlibav_flush_buffers( (lwlibav_decode_handler_t *)adhp );
          if( adhp->error )
              return 0;
 +        adhp->ctx->flags2 |= AV_CODEC_FLAG2_SKIP_MANUAL;
          /* Seek and get a audio packet. */
          rap_number = seek_audio( adhp, frame_number, past_rap_number, pkt, output_flags != AUDIO_OUTPUT_NO_FLAGS ? adhp->frame_buffer : NULL );
-+        if( !rap_number )
++        if( !rap_number || set_indexed_padding( adhp, pkt, frame_number ) < 0 )
 +            return 0;
          already_gotten = 1;
      }
      do
-@@ -584,7 +648,9 @@ retry_seek:
+@@ -584,7 +658,9 @@ retry_seek:
          else if( alter_pkt->size <= 0 )
          {
              /* Getting an audio packet must be after flushing all remaining samples in resampler's FIFO buffer. */
@@ -271,15 +291,28 @@ index 1d3754c..c967f71 100644
              make_decodable_packet( alter_pkt, pkt );
          }
          /* Decode and output from an audio packet. */
+diff --git a/common/lwlibav_audio.h b/common/lwlibav_audio.h
+index 76a38e6..122c4b6 100644
+--- a/common/lwlibav_audio.h
++++ b/common/lwlibav_audio.h
+@@ -119,6 +119,8 @@ uint64_t lwlibav_audio_count_overall_pcm_samples
+     int                             output_sample_rate
+ );
+ 
++int lwlibav_audio_get_last_packet( lwlibav_audio_decode_handler_t *adhp, AVPacket *pkt );
++
+ uint64_t lwlibav_audio_get_pcm_samples
+ (
+     lwlibav_audio_decode_handler_t *adhp,
 diff --git a/common/lwlibav_audio_internal.h b/common/lwlibav_audio_internal.h
-index 3aa24fa..46993c6 100644
+index 3aa24fa..9313d73 100644
 --- a/common/lwlibav_audio_internal.h
 +++ b/common/lwlibav_audio_internal.h
 @@ -20,6 +20,8 @@
  
  /* This file is available under an ISC license. */
  
-+#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 1
++#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 3
 +
  typedef struct
  {

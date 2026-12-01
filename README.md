@@ -24,8 +24,11 @@ AAC flush alone preserves window history that can change retained priming
 samples. Middle seeks and sequential reads retain their usual decoder path.
 
 Each build applies its FFmpeg and L-SMASH-Works patches to private source copies.
-Akarin also reads gapless metadata when opening an existing index. Its on-disk
-index continues to store coded frame lengths. Both backends expose API 1.1.0.
+Both builds keep coded frame lengths in the on-disk index and apply gapless
+metadata when opening it. For Ogg Vorbis, the first packet after each seek
+primes the overlap window. The final page's granule position sets the end
+of the decoded PCM.
+Both backends expose API 1.1.0.
 Use the native release, Git revision and build manifest to identify the audio fixes.
 
 ## Reproducible HOE builds
@@ -102,7 +105,7 @@ Python 3, FFmpeg and FFprobe on `PATH`:
 python scripts/test_native_audio_reads.py --native-library artifacts/native/win-x64-hoe/lsmasnative.dll
 ```
 
-The tests generate PCM, FLAC, MP3, AAC, Opus and delayed A/V media under
+The tests generate PCM, FLAC, MP3, AAC, Opus, Vorbis and delayed A/V media under
 `artifacts`. They verify output lengths using container timing and independent
 FFmpeg decoding as appropriate across sub-frame, one-second and longer inputs;
 compare full reads with sequential

@@ -1580,9 +1580,9 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     return output_count;
 }
 
-#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 2
+#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 4
 #error HOE builds require the seek-aware audio read contract dependency patch
-#elif !LSMAS_LSW_VARIANT_HOE && !defined(LSMAS_AKARIN_AUDIO_READ_CONTRACT)
+#elif !LSMAS_LSW_VARIANT_HOE && LSMAS_AKARIN_AUDIO_READ_CONTRACT < 3
 #error Akarin builds require the seek-aware audio read contract dependency patch
 #endif
 
@@ -1616,62 +1616,124 @@ static uint32_t audio_boundary_padding( lwlibav_audio_decode_handler_t *adhp, co
     if( codec != AV_CODEC_ID_OPUS || size >= 10 )
         return 0;
 
-    AVStream *stream = adhp->format->streams[adhp->stream_index];
-    if( !strcmp( adhp->format->iformat->name, "ogg" ) && stream->duration > 0 )
-    {
-        /* Seeking to the EOS page can lose its discard metadata. The final
-         * granule includes pre-skip, which the index has already removed. */
-        int64_t declared = av_rescale_q( stream->duration, stream->time_base, samples ) - adhp->ctx->initial_padding;
-        int64_t indexed = 0;
-        for( uint32_t i = 1; i <= adhp->frame_count; ++i )
-            indexed += adhp->frame_list[i].length;
-        if( indexed > declared && indexed - declared <= last->length )
-            return indexed - declared;
-    }
     return duration >= 0 && duration < last->length ? last->length - duration : 0;
 }
 
-/* Re-read the boundary packets on open. Indexes on disk, including those
- * from previous releases, continue to store coded sample counts. */
+/* On a single audio page the demuxer has no preceding granule to seed its
+ * timestamps after a seek. The selected stream's EOS page owns the PCM end. */
+static int64_t single_page_ogg_tail( lwlibav_audio_decode_handler_t *adhp, int vorbis )
+{
+    AVIOContext *io = adhp->format->pb;
+    int64_t offset = adhp->frame_list[1].file_offset;
+    uint8_t header[27];
+    int64_t saved = avio_tell( io );
+    if( saved < 0 || avio_seek( io, offset, SEEK_SET ) != offset )
+        return -1;
+    int size = avio_read( io, header, sizeof(header) );
+    if( avio_seek( io, saved, SEEK_SET ) != saved || size != sizeof(header)
+     || memcmp( header, "OggS", 4 ) || header[4] != 0 || !(header[5] & 4) )
+        return -1;
+    uint64_t granule = AV_RL64( header + 6 );
+    if( granule > INT64_MAX )
+        return -1;
+    int64_t duration = (int64_t)granule - (vorbis ? 0 : adhp->initial_padding);
+    for( uint32_t i = vorbis ? 2 : 1; i < adhp->frame_count; ++i )
+    {
+        int length = adhp->frame_list[i].length;
+        if( length < 0 || length > duration )
+            return -1;
+        duration -= length;
+    }
+    return duration;
+}
+
+static int read_audio_boundary_padding( lwlibav_audio_decode_handler_t *adhp, const audio_frame_info_t *target,
+                                        int tail, int last_coded_length, uint32_t *skip )
+{
+    int64_t timestamp = target->pts != AV_NOPTS_VALUE ? target->pts : target->dts;
+    int flags = AVSEEK_FLAG_BACKWARD;
+    if( timestamp == AV_NOPTS_VALUE )
+    {
+        if( target->file_offset < 0 )
+            return 0;
+        timestamp = target->file_offset;
+        flags |= AVSEEK_FLAG_BYTE;
+    }
+    if( av_seek_frame( adhp->format, adhp->stream_index, timestamp, flags ) < 0 )
+        return -1;
+    AVPacket *packet = av_packet_alloc();
+    if( !packet )
+        return -1;
+    int result = -1;
+    while( av_read_frame( adhp->format, packet ) >= 0 )
+    {
+        if( packet->stream_index == adhp->stream_index
+            && ((target->pts != AV_NOPTS_VALUE && packet->pts == target->pts)
+                || (target->pts == AV_NOPTS_VALUE && target->dts != AV_NOPTS_VALUE && packet->dts == target->dts)
+                || (target->pts == AV_NOPTS_VALUE && target->dts == AV_NOPTS_VALUE && packet->pos == target->file_offset)) )
+        {
+            *skip = audio_boundary_padding( adhp, packet, tail, last_coded_length );
+            result = 0;
+            break;
+        }
+        av_packet_unref( packet );
+    }
+    av_packet_free( &packet );
+    return result;
+}
+
+static int64_t ogg_last_frame_length( lsmas_handle_t *h, int vorbis, int last_coded_length )
+{
+    lwlibav_audio_decode_handler_t *adhp = h->adhp;
+    audio_frame_info_t *first = &adhp->frame_list[1];
+    audio_frame_info_t *last = &adhp->frame_list[adhp->frame_count];
+    if( first->file_offset >= 0 && first->file_offset == last->file_offset )
+    {
+        int64_t duration = single_page_ogg_tail( adhp, vorbis );
+        if( h->audio_sync_to_video && duration > last->length )
+            h->lwh.av_gap += duration - last->length;
+        return FFMIN( duration, last->length );
+    }
+    /* Enter the EOS page in packet order before the decoder replaces the
+     * demuxer's discard metadata with values from the trimmed index. */
+    AVPacket *packet = av_packet_alloc();
+    if( !packet )
+        return -1;
+    int64_t duration = -1;
+    if( lwlibav_audio_get_last_packet( adhp, packet ) == 0 )
+    {
+        duration = vorbis ? packet->duration
+                          : (int64_t)last->length - audio_boundary_padding( adhp, packet, 1, last_coded_length );
+        if( vorbis && h->audio_sync_to_video )
+            h->lwh.av_gap += first->length;
+    }
+    av_packet_free( &packet );
+    return FFMIN( duration, last->length );
+}
+
+/* Indexes on disk, including those from previous releases, store coded sample counts. */
 static int trim_audio_index_padding( lsmas_handle_t *h )
 {
     lwlibav_audio_decode_handler_t *adhp = h->adhp;
+    int ogg = !strcmp( adhp->format->iformat->name, "ogg" );
+    int vorbis = ogg && adhp->ctx->codec_id == AV_CODEC_ID_VORBIS;
     int last_coded_length = adhp->frame_list[adhp->frame_count].length;
-    for( int tail = 0; tail < 2; ++tail )
+    for( int tail = vorbis ? 1 : 0; tail < 2; ++tail )
     {
         uint32_t number = tail ? adhp->frame_count : 1;
         audio_frame_info_t *target = &adhp->frame_list[number];
-        int64_t timestamp = target->pts != AV_NOPTS_VALUE ? target->pts : target->dts;
-        int flags = AVSEEK_FLAG_BACKWARD;
-        if( timestamp == AV_NOPTS_VALUE )
-        {
-            if( target->file_offset < 0 )
-                continue;
-            timestamp = target->file_offset;
-            flags |= AVSEEK_FLAG_BYTE;
-        }
-        if( av_seek_frame( adhp->format, adhp->stream_index, timestamp, flags ) < 0 )
-            return -1;
-        AVPacket *packet = av_packet_alloc();
-        if( !packet )
-            return -1;
-        int matched = 0;
         uint32_t skip = 0;
-        while( av_read_frame( adhp->format, packet ) >= 0 )
+        if( tail && ogg && (vorbis || adhp->ctx->codec_id == AV_CODEC_ID_OPUS) )
         {
-            if( packet->stream_index == adhp->stream_index
-                && ((target->pts != AV_NOPTS_VALUE && packet->pts == target->pts)
-                    || (target->pts == AV_NOPTS_VALUE && target->dts != AV_NOPTS_VALUE && packet->dts == target->dts)
-                    || (target->pts == AV_NOPTS_VALUE && target->dts == AV_NOPTS_VALUE && packet->pos == target->file_offset)) )
-            {
-                skip = audio_boundary_padding( adhp, packet, tail, last_coded_length );
-                matched = 1;
-                break;
-            }
-            av_packet_unref( packet );
+            int64_t duration = ogg_last_frame_length( h, vorbis, last_coded_length );
+            if( duration < 0 )
+                return -1;
+            skip = target->length - (int)duration;
+            /* The first Vorbis packet only primes the decoder's overlap window. */
+            if( vorbis )
+                adhp->frame_list[1].length = 0;
         }
-        av_packet_free( &packet );
-        if( !matched )
+        else if( read_audio_boundary_padding( adhp, target, tail, last_coded_length, &skip ) < 0 )
             return -1;
         if( !tail )
             adhp->initial_padding = skip;
