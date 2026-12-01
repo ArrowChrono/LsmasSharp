@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
+import zipfile
 
 # The embeddable Windows Python does not put the script directory on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -124,6 +125,18 @@ cp -R "$work/install" "$5"
             raise
 
 
+def package_release(output):
+    with tempfile.TemporaryDirectory(dir=output) as work:
+        archive = Path(work) / "release.zip"
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for name in ("lsmasnative.dll", "lsmasnative.pdb", "build-manifest.txt", "libdovi-LICENSE.txt"):
+                bundle.write(output / name, name)
+        digest = sha256(archive)
+        asset = output / f"lsmasnative-win64-akarinvs_{digest[:16]}.zip"
+        archive.replace(asset)
+    print(f"{digest}  {asset.name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lsmas-works-dir", default="build-deps/L-SMASH-Works-AkarinVS")
@@ -193,6 +206,8 @@ def main():
     (output / "build-manifest.txt").write_text("".join(f"{key}={value}\n" for key, value in manifest.items()),
                                               encoding="utf-8", newline="\n")
     print(f"Built {output / 'lsmasnative.dll'}")
+    if args.release:
+        package_release(output)
 
 
 if __name__ == "__main__":

@@ -88,6 +88,10 @@ before static linking. Local dependencies live under `build-deps/`. Use
 `--skip-ffmpeg --ffmpeg-prefix PATH` to reuse a built Akarin prefix, or `--lsmas-works-dir PATH`
 to read the pinned commit from an existing Git tree. The default output directory,
 `artifacts/native/win-x64/`, contains the DLL, PDB, libdovi license and build manifest.
+Release builds also place these four files at the root of a ZIP named with the first
+16 hex digits of its SHA-256 and print the full digest. Windows packagers can pin that
+filename and digest. The manifest records the native revision, patch hashes and DLL SHA-256.
+A manual `akarinvs-win64` workflow run makes the same ZIP available as a downloadable artifact.
 
 ## Native audio regression tests
 

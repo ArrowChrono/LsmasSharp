@@ -70,6 +70,14 @@ jobs:
             ${{ env.OUT_DIR }}/libdovi-LICENSE.txt
           if-no-files-found: error
 
+      - name: Upload pinned release ZIP
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ env.OUT_DIR }}/lsmasnative-win64-akarinvs_*.zip
+          archive: false
+          if-no-files-found: error
+
   audio-regression:
     name: verify Windows audio reads
     needs: build
