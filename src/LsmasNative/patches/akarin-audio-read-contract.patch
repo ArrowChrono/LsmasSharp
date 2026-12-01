@@ -167,7 +167,7 @@ index f9add46..cca5616 100644
                  else
                      for( uint32_t i = 1; i <= adhp->exh.delay_count; i++ )
 diff --git a/common/lwlibav_audio.c b/common/lwlibav_audio.c
-index 1d3754c..ce2dab3 100644
+index 1d3754c..fad17f5 100644
 --- a/common/lwlibav_audio.c
 +++ b/common/lwlibav_audio.c
 @@ -30,6 +30,7 @@ extern "C"
@@ -272,7 +272,7 @@ index 1d3754c..ce2dab3 100644
 +        enum AVCodecID codec = adhp->exh.entries[config].codec_id;
 +        /* After a Vorbis flush the first packet builds the overlap window and
 +         * emits no PCM, so its length does not contribute to the seek offset. */
-+        if( codec == AV_CODEC_ID_VORBIS && !strcmp( adhp->format->iformat->name, "ogg" ) )
++        if( lwlibav_audio_uses_vorbis_overlap( codec, adhp->format->iformat ) )
 +            return frame_list[frame_number - 1].extradata_index == config ? frame_number - 1 : frame_number;
 +        const AVCodecDescriptor *desc = avcodec_descriptor_get( codec );
 +        int64_t preroll = adhp->ctx->seek_preroll;
@@ -432,21 +432,27 @@ index 76a38e6..949f087 100644
  (
      lwlibav_audio_decode_handler_t *adhp,
 diff --git a/common/lwlibav_audio_internal.h b/common/lwlibav_audio_internal.h
-index 3aa24fa..d261623 100644
+index 3aa24fa..24a1adf 100644
 --- a/common/lwlibav_audio_internal.h
 +++ b/common/lwlibav_audio_internal.h
-@@ -20,6 +20,10 @@
+@@ -20,6 +20,16 @@
  
  /* This file is available under an ISC license. */
  
-+#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 4
++#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 5
++
++static inline int lwlibav_audio_uses_vorbis_overlap( enum AVCodecID codec, const AVInputFormat *format )
++{
++    return codec == AV_CODEC_ID_VORBIS
++        && (format == av_find_input_format( "ogg" ) || format == av_find_input_format( "matroska" ));
++}
 +
 +void lwlibav_audio_get_packet_padding( const AVPacket *pkt, uint32_t *skip, uint32_t *discard );
 +
  typedef struct
  {
      int64_t  pts;
-@@ -30,6 +34,8 @@ typedef struct
+@@ -30,6 +40,8 @@ typedef struct
      uint8_t  keyframe;
      int      length;
      int      sample_rate;
@@ -455,7 +461,7 @@ index 3aa24fa..d261623 100644
  } audio_frame_info_t;
  
  struct lwlibav_audio_decode_handler_tag
-@@ -57,6 +63,8 @@ struct lwlibav_audio_decode_handler_tag
+@@ -57,6 +69,8 @@ struct lwlibav_audio_decode_handler_tag
      /* */
      AVPacket            packet;         /* for getting and freeing */
      AVPacket            alter_packet;   /* for consumed by the decoder instead of 'packet'. */
