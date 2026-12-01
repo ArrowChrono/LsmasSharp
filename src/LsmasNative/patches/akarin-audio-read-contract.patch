@@ -77,8 +77,97 @@ index 5029167..3bc8810 100644
                  output_length        += resampled_length;
                  aohp->request_length -= resampled_length;
                  aohp->output_sample_offset = 0;
+diff --git a/common/lwindex.c b/common/lwindex.c
+index f9add46..cca5616 100644
+--- a/common/lwindex.c
++++ b/common/lwindex.c
+@@ -30,6 +30,7 @@ extern "C"
+ #include <libavcodec/avcodec.h>         /* Decoder */
+ #include <libavcodec/bsf.h>
+ #include <libswresample/swresample.h>   /* Resampler/Buffer */
++#include <libavutil/avstring.h>
+ #include <libavutil/mathematics.h>      /* Timebase rescaler */
+ #include <libavutil/pixdesc.h>
+ #ifdef __cplusplus
+@@ -2195,6 +2196,8 @@ static int create_index
+     uint64_t  audio_duration        = 0;
+     int64_t   first_dts             = AV_NOPTS_VALUE;
+     int64_t   filesize              = avio_size( format_ctx->pb );
++    int       matroska              = av_match_name( "matroska", format_ctx->iformat->name );
++    adhp->missing_block_padding = 0;
+     if( indicator->open )
+         indicator->open( php );
+     /* Start to read frames and write the index file. */
+@@ -2476,6 +2479,10 @@ static int create_index
+                                 : av_get_bytes_per_sample( pkt_ctx->sample_fmt ) << 3;
+             /* Get audio frame_length. */
+             int frame_length = get_audio_frame_length( helper, pkt_ctx, &pkt );
++            int block_padding = matroska && pkt_ctx->codec_id == AV_CODEC_ID_OPUS;
++            uint32_t skip = 0, discard = 0;
++            if( block_padding )
++                lwlibav_audio_get_packet_padding( &pkt, &skip, &discard );
+             /* Set audio frame info if this stream is active. */
+             if( pkt.stream_index == adhp->stream_index )
+             {
+@@ -2493,6 +2500,8 @@ static int create_index
+                     info->sample_number   = audio_sample_count;
+                     info->extradata_index = extradata_index;
+                     info->sample_rate     = pkt_ctx->sample_rate;
++                    info->skip_samples    = skip;
++                    info->discard_samples = discard;
+                     if( frame_length != -1 && audio_sample_count > helper->delay_count )
+                     {
+                         uint32_t audio_frame_number = audio_sample_count - helper->delay_count;
+@@ -2547,10 +2556,12 @@ static int create_index
+                     entry->codec_tag = pkt_ctx->codec_tag;
+             }
+             /* Write an audio packet info to the index file. */
+-            print_index( index, "Index=%d,POS=%" PRId64 ",PTS=%" PRId64 ",DTS=%" PRId64 ",EDI=%d\n"
+-                         "Length=%d\n",
+-                         pkt.stream_index, pkt.pos, pkt.pts, pkt.dts, extradata_index,
+-                         frame_length );
++            print_index( index, "Index=%d,POS=%" PRId64 ",PTS=%" PRId64 ",DTS=%" PRId64 ",EDI=%d\n",
++                         pkt.stream_index, pkt.pos, pkt.pts, pkt.dts, extradata_index );
++            if( block_padding )
++                print_index( index, "Length=%d,Padding=%" PRIu32 ":%" PRIu32 "\n", frame_length, skip, discard );
++            else
++                print_index( index, "Length=%d\n", frame_length );
+         }
+         else
+             stream->discard = AVDISCARD_ALL;
+@@ -2930,6 +2941,7 @@ static int parse_index
+      || fscanf( index, "<ActiveAudioStreamIndex>%d</ActiveAudioStreamIndex>\n", &active_audio_index ) != 1 )
+         return -1;
+     lwhp->format_name = format_name;
++    int matroska = av_match_name( "matroska", format_name );
+     adhp->dv_in_avi = !strcmp( lwhp->format_name, "avi" ) ? -1 : 0;
+     int video_present = (active_video_index >= 0);
+     int audio_present = (active_audio_index >= 0);
+@@ -3123,8 +3135,12 @@ static int parse_index
+                 char    *sample_fmt      = stream_info[stream_index].fmt;
+                 int      bits_per_sample = stream_info[stream_index].bits_per_sample;
+                 int      frame_length;
+-                if( sscanf( buf, "Length=%d", &frame_length ) != 1 )
++                uint32_t skip = 0, discard = 0;
++                int fields = sscanf( buf, "Length=%d,Padding=%" SCNu32 ":%" SCNu32, &frame_length, &skip, &discard );
++                if( fields != 1 && fields != 3 )
+                     goto fail_parsing;
++                if( fields == 1 && matroska && codec_id == AV_CODEC_ID_OPUS )
++                    adhp->missing_block_padding = 1;
+                 if( adhp->codec_id == AV_CODEC_ID_NONE )
+                     adhp->codec_id = (enum AVCodecID)codec_id;
+                 if( (channels | layout | sample_rate | bits_per_sample) && extradata_index != -1 && audio_duration <= INT32_MAX )
+@@ -3154,6 +3170,8 @@ static int parse_index
+                     info->sample_number   = audio_sample_count;
+                     info->extradata_index = extradata_index;
+                     info->sample_rate     = sample_rate;
++                    info->skip_samples    = skip;
++                    info->discard_samples = discard;
+                 }
+                 else
+                     for( uint32_t i = 1; i <= adhp->exh.delay_count; i++ )
 diff --git a/common/lwlibav_audio.c b/common/lwlibav_audio.c
-index 1d3754c..b6043ac 100644
+index 1d3754c..ce2dab3 100644
 --- a/common/lwlibav_audio.c
 +++ b/common/lwlibav_audio.c
 @@ -30,6 +30,7 @@ extern "C"
@@ -89,7 +178,51 @@ index 1d3754c..b6043ac 100644
  #include <libavutil/opt.h>
  #ifdef __cplusplus
  }
-@@ -263,23 +264,22 @@ static int find_start_audio_frame
+@@ -190,6 +191,35 @@ void lwlibav_audio_force_seek
+     adhp->next_pcm_sample_number = adhp->pcm_sample_count + 1;
+ }
+ 
++void lwlibav_audio_get_packet_padding( const AVPacket *pkt, uint32_t *skip, uint32_t *discard )
++{
++    int size = 0;
++    const uint8_t *side = av_packet_get_side_data( pkt, AV_PKT_DATA_SKIP_SAMPLES, &size );
++    *skip    = size >= 10 ? AV_RL32( side ) : 0;
++    *discard = size >= 10 ? AV_RL32( side + 4 ) : 0;
++}
++
++/* Older Matroska Opus indexes store only coded lengths. The newly opened demuxer
++ * is at the first packet, including packets buffered by avformat_find_stream_info. */
++static int read_legacy_block_padding( lwlibav_audio_decode_handler_t *adhp )
++{
++    AVPacket *pkt = &adhp->packet;
++    for( uint32_t i = 1; i <= adhp->frame_count; ++i )
++    {
++        audio_frame_info_t *frame = &adhp->frame_list[i];
++        if( lwlibav_get_av_frame( adhp->format, adhp->stream_index, i, pkt )
++         || (frame->file_offset >= 0 && frame->file_offset != pkt->pos) )
++        {
++            lw_log_show( &adhp->lh, LW_LOG_FATAL, "Failed to match Opus packet %u to the index.", i );
++            av_packet_unref( pkt );
++            return -1;
++        }
++        lwlibav_audio_get_packet_padding( pkt, &frame->skip_samples, &frame->discard_samples );
++    }
++    av_packet_unref( pkt );
++    return 0;
++}
++
+ int lwlibav_audio_get_desired_track
+ (
+     const char                     *file_path,
+@@ -201,6 +231,7 @@ int lwlibav_audio_get_desired_track
+     if( adhp->stream_index < 0
+      || adhp->frame_count == 0
+      || lavf_open_file( &adhp->format, file_path, &adhp->lh ) < 0
++     || (adhp->missing_block_padding && read_legacy_block_padding( adhp ) < 0)
+      || find_and_open_decoder( &ctx, adhp->format->streams[ adhp->stream_index ]->codecpar,
+                                adhp->preferred_decoder_names, 0, threads ) < 0 )
+     {
+@@ -263,23 +294,22 @@ static int find_start_audio_frame
      uint64_t current_frame_pos               = 0;
      uint64_t next_frame_pos                  = 0;
      int      current_sample_rate             = frame_list[frame_number].sample_rate > 0 ? frame_list[frame_number].sample_rate : adhp->ctx->sample_rate;
@@ -117,7 +250,7 @@ index 1d3754c..b6043ac 100644
          resampled_sample_count = output_sample_rate == current_sample_rate || pcm_sample_count == 0
                                 ? pcm_sample_count
                                 : (pcm_sample_count * output_sample_rate - 1) / current_sample_rate + 1;
-@@ -289,21 +289,58 @@ static int find_start_audio_frame
+@@ -289,21 +319,58 @@ static int find_start_audio_frame
          ++frame_number;
      } while( frame_number <= adhp->frame_count );
      *start_offset = start_frame_pos - current_frame_pos;
@@ -185,7 +318,7 @@ index 1d3754c..b6043ac 100644
  static inline void make_decodable_packet
  (
      AVPacket *alt_pkt,
-@@ -327,6 +364,24 @@ static uint32_t get_audio_rap
+@@ -327,6 +394,24 @@ static uint32_t get_audio_rap
          --rap_number;
      if( rap_number == 0 )
          rap_number = 1;
@@ -210,7 +343,7 @@ index 1d3754c..b6043ac 100644
      return rap_number;
  }
  
-@@ -348,7 +403,7 @@ static uint32_t shift_current_frame_number_pos
+@@ -348,7 +433,7 @@ static uint32_t shift_current_frame_number_pos
      }
      else
      {
@@ -219,7 +352,7 @@ index 1d3754c..b6043ac 100644
          if( i == 0 )
              return 0;
      }
-@@ -442,11 +497,13 @@ retry_seek:;
+@@ -442,11 +527,13 @@ retry_seek:;
          {
              /* Actual decoding to establish stability of subsequent decoding. */
              AVPacket *alter_pkt = &adhp->alter_packet;
@@ -234,13 +367,7 @@ index 1d3754c..b6043ac 100644
          if( !match && error_count <= MAX_ERROR_COUNT )
          {
              /* Shift the current frame number in order to match file offset, PTS or DTS
-@@ -478,12 +535,17 @@ retry_seek:;
-             }
-             match = 1;
-         }
-         ++i;
-     }
-     return rap_number;
+@@ -484,6 +571,11 @@ retry_seek:;
  #undef MAX_ERROR_COUNT
  }
  
@@ -252,7 +379,7 @@ index 1d3754c..b6043ac 100644
  uint64_t lwlibav_audio_get_pcm_samples
  (
      lwlibav_audio_decode_handler_t *adhp,
-@@ -532,6 +594,15 @@ uint64_t lwlibav_audio_get_pcm_samples
+@@ -532,6 +624,15 @@ uint64_t lwlibav_audio_get_pcm_samples
              aohp->request_length -= silence_length;
              start_frame_pos = 0;
          }
@@ -268,7 +395,7 @@ index 1d3754c..b6043ac 100644
          frame_number = find_start_audio_frame( adhp, aohp->output_sample_rate, start_frame_pos, &aohp->output_sample_offset );
  retry_seek:
          av_packet_unref( pkt );
-@@ -558,8 +629,11 @@ retry_seek:
+@@ -558,8 +659,11 @@ retry_seek:
              lwlibav_flush_buffers( (lwlibav_decode_handler_t *)adhp );
          if( adhp->error )
              return 0;
@@ -280,7 +407,7 @@ index 1d3754c..b6043ac 100644
          already_gotten = 1;
      }
      do
-@@ -584,7 +658,9 @@ retry_seek:
+@@ -584,7 +688,9 @@ retry_seek:
          else if( alter_pkt->size <= 0 )
          {
              /* Getting an audio packet must be after flushing all remaining samples in resampler's FIFO buffer. */
@@ -292,7 +419,7 @@ index 1d3754c..b6043ac 100644
          }
          /* Decode and output from an audio packet. */
 diff --git a/common/lwlibav_audio.h b/common/lwlibav_audio.h
-index 76a38e6..122c4b6 100644
+index 76a38e6..949f087 100644
 --- a/common/lwlibav_audio.h
 +++ b/common/lwlibav_audio.h
 @@ -119,6 +119,8 @@ uint64_t lwlibav_audio_count_overall_pcm_samples
@@ -305,19 +432,21 @@ index 76a38e6..122c4b6 100644
  (
      lwlibav_audio_decode_handler_t *adhp,
 diff --git a/common/lwlibav_audio_internal.h b/common/lwlibav_audio_internal.h
-index 3aa24fa..9313d73 100644
+index 3aa24fa..d261623 100644
 --- a/common/lwlibav_audio_internal.h
 +++ b/common/lwlibav_audio_internal.h
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,10 @@
  
  /* This file is available under an ISC license. */
  
-+#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 3
++#define LSMAS_AKARIN_AUDIO_READ_CONTRACT 4
++
++void lwlibav_audio_get_packet_padding( const AVPacket *pkt, uint32_t *skip, uint32_t *discard );
 +
  typedef struct
  {
      int64_t  pts;
-@@ -30,6 +32,8 @@ typedef struct
+@@ -30,6 +34,8 @@ typedef struct
      uint8_t  keyframe;
      int      length;
      int      sample_rate;
@@ -326,10 +455,11 @@ index 3aa24fa..9313d73 100644
  } audio_frame_info_t;
  
  struct lwlibav_audio_decode_handler_tag
-@@ -57,6 +61,7 @@ struct lwlibav_audio_decode_handler_tag
+@@ -57,6 +63,8 @@ struct lwlibav_audio_decode_handler_tag
      /* */
      AVPacket            packet;         /* for getting and freeing */
      AVPacket            alter_packet;   /* for consumed by the decoder instead of 'packet'. */
++    int                 missing_block_padding;
 +    uint32_t            initial_padding;
      uint32_t            frame_length;
      uint32_t            last_frame_number;

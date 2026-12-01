@@ -1580,11 +1580,21 @@ static int64_t count_decoded_audio_samples( lsmas_handle_t *h )
     return output_count;
 }
 
-#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 4
-#error HOE builds require the seek-aware audio read contract dependency patch
-#elif !LSMAS_LSW_VARIANT_HOE && LSMAS_AKARIN_AUDIO_READ_CONTRACT < 3
+#if LSMAS_LSW_VARIANT_HOE && LSMAS_HOE_AUDIO_READ_CONTRACT < 5
+#error HOE builds require the per-block audio padding dependency patch
+#elif !LSMAS_LSW_VARIANT_HOE && LSMAS_AKARIN_AUDIO_READ_CONTRACT < 4
 #error Akarin builds require the seek-aware audio read contract dependency patch
 #endif
+
+/* A millisecond tick cannot distinguish a complete 2.5 ms Opus frame from a
+ * shorter one. A duration-based trim needs at least one tick per sample. */
+static int opus_duration_has_sample_precision( const lwlibav_audio_decode_handler_t *adhp )
+{
+    int rate = adhp->frame_list[adhp->frame_count].sample_rate;
+    if( rate <= 0 )
+        rate = adhp->ctx->sample_rate;
+    return rate > 0 && av_cmp_q( adhp->time_base, (AVRational){ 1, rate } ) <= 0;
+}
 
 static uint32_t audio_boundary_padding( lwlibav_audio_decode_handler_t *adhp, const AVPacket *packet,
                                         int tail, int last_coded_length )
@@ -1613,7 +1623,7 @@ static uint32_t audio_boundary_padding( lwlibav_audio_decode_handler_t *adhp, co
      * discard side data. The index still records the full coded frame. */
     if( codec == AV_CODEC_ID_AAC && adhp->format->iformat == av_find_input_format( "mov" ) )
         return duration >= 0 && duration < last_coded_length ? last_coded_length - duration : 0;
-    if( codec != AV_CODEC_ID_OPUS || size >= 10 )
+    if( codec != AV_CODEC_ID_OPUS || size >= 10 || !opus_duration_has_sample_precision( adhp ) )
         return 0;
 
     return duration >= 0 && duration < last->length ? last->length - duration : 0;
@@ -1717,13 +1727,36 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
     lwlibav_audio_decode_handler_t *adhp = h->adhp;
     int ogg = !strcmp( adhp->format->iformat->name, "ogg" );
     int vorbis = ogg && adhp->ctx->codec_id == AV_CODEC_ID_VORBIS;
-    int last_coded_length = adhp->frame_list[adhp->frame_count].length;
+    audio_frame_info_t *last = &adhp->frame_list[adhp->frame_count];
+    int last_coded_length = last->length;
+    int64_t indexed_padding[2] = { -1, -1 };   /* head and tail, or probe the boundary packet */
+    if( adhp->ctx->codec_id == AV_CODEC_ID_OPUS && adhp->format->iformat == av_find_input_format( "matroska" ) )
+    {
+        /* Stream pre-skip and final discard can span frames. Keep them for the
+         * boundary pass and apply the remaining trims to their own blocks. */
+        audio_frame_info_t *first = &adhp->frame_list[1];
+        indexed_padding[0] = FFMAX( (int64_t)first->skip_samples, adhp->ctx->initial_padding );
+        if( last->discard_samples || !opus_duration_has_sample_precision( adhp ) )
+            indexed_padding[1] = last->discard_samples;
+        first->skip_samples = 0;
+        last->discard_samples = 0;
+        for( uint32_t i = 1; i <= adhp->frame_count; ++i )
+        {
+            audio_frame_info_t *frame = &adhp->frame_list[i];
+            uint64_t padding = (uint64_t)frame->skip_samples + frame->discard_samples;
+            if( frame->length < 0 || padding > (uint32_t)frame->length )
+                return -1;
+            frame->length -= (int)padding;
+        }
+    }
     for( int tail = vorbis ? 1 : 0; tail < 2; ++tail )
     {
         uint32_t number = tail ? adhp->frame_count : 1;
         audio_frame_info_t *target = &adhp->frame_list[number];
         uint32_t skip = 0;
-        if( tail && ogg && (vorbis || adhp->ctx->codec_id == AV_CODEC_ID_OPUS) )
+        if( indexed_padding[tail] >= 0 )
+            skip = (uint32_t)indexed_padding[tail];
+        else if( tail && ogg && (vorbis || adhp->ctx->codec_id == AV_CODEC_ID_OPUS) )
         {
             int64_t duration = ogg_last_frame_length( h, vorbis, last_coded_length );
             if( duration < 0 )
@@ -1737,20 +1770,14 @@ static int trim_audio_index_padding( lsmas_handle_t *h )
             return -1;
         if( !tail )
             adhp->initial_padding = skip;
-#if LSMAS_LSW_VARIANT_HOE
-        else
-            adhp->trailing_padding = skip;
-#endif
         for( uint32_t i = number; skip && i >= 1 && i <= adhp->frame_count; tail ? --i : ++i )
         {
             audio_frame_info_t *frame = &adhp->frame_list[i];
             if( frame->length < 0 )
                 return -1;
             uint32_t amount = FFMIN( skip, (uint32_t)frame->length );
-#if !LSMAS_LSW_VARIANT_HOE
-            if( tail ) frame->discard_samples = amount;
-            else       frame->skip_samples = amount;
-#endif
+            if( tail ) frame->discard_samples += amount;
+            else       frame->skip_samples += amount;
             frame->length -= amount;
             skip -= amount;
         }
@@ -1907,7 +1934,7 @@ static int init_audio_provider_on_handle( lsmas_handle_t *h, const lsmas_audio_o
     AVCodecContext *ctx = lwlibav_audio_get_codec_context( h->adhp );
     if( trim_audio_index_padding( h ) < 0 )
     {
-        set_error_message( error_message, "Failed to read indexed audio boundary packets." );
+        set_error_message( error_message, "Failed to resolve indexed audio padding." );
         return -1;
     }
     int64_t decoded_samples = count_decoded_audio_samples( h );
@@ -2698,7 +2725,7 @@ LSMAS_NATIVE_API lsmas_handle_t *lsmas_audio_open_utf8(
     AVCodecContext *ctx = lwlibav_audio_get_codec_context( h->adhp );
     if( trim_audio_index_padding( h ) < 0 )
     {
-        set_error_message( error_message, "Failed to read indexed audio boundary packets." );
+        set_error_message( error_message, "Failed to resolve indexed audio padding." );
         lsmas_video_close( h );
         return NULL;
     }

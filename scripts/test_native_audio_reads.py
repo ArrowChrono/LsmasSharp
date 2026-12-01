@@ -379,6 +379,77 @@ class NativeAudioReadTests(unittest.TestCase):
         self.assertLessEqual(max((abs(a - b) for a, b in zip(actual, expected)), default=0), 1)
         self.assertEqual([0] * (length - len(expected)), actual[len(expected):])
 
+    def encode_opus_bursts(self, media, samples, *encoder_args):
+        # Silent preroll makes the bursts comparable after random seeks.
+        source = f"aevalsrc=0.15*sin(2*PI*997*t)*not(between(n\\,960\\,{samples - 961})):s=48000"
+        subprocess.run([ARGS.ffmpeg, "-v", "error", "-f", "lavfi", "-i", source,
+                        "-af", f"atrim=end_sample={samples}", "-c:a", "libopus", *encoder_args, str(media)],
+                       check=True, timeout=10)
+
+    def test_opus_tail_duration_uses_stream_time_base(self):
+        for ext, ms, count in [("mka", "2.5", 48000), ("mka", "5", 48000),
+                               ("opus", "2.5", 48017), ("mp4", "2.5", 48017)]:
+            media = self.directory / f"lowdelay-{ms}.{ext}"
+            self.encode_opus_bursts(media, count, "-application", "lowdelay", "-frame_duration", ms,
+                                    *(["-movie_timescale", "48000"] if ext == "mp4" else []))
+            # Some FFmpeg versions decode the last MP4 packet beyond its declared duration.
+            filters = [f"atrim=end_sample={count}"] if ext == "mp4" else []
+            pcm = self.ffmpeg_samples(media, 48000, filters=filters)
+            self.assertEqual(count, len(pcm))
+            self.assertTrue(any(pcm[-24:]))
+            index = media.with_suffix(media.suffix + ".lwi")
+            for cached in (False, True):
+                with self.opened(media, cachefile=index) as (handle, info):
+                    with self.subTest(media=media.name, cached=cached, check="length"):
+                        self.assertEqual((count, 0, count), (info.decoded_samples, info.delay_samples, info.total_samples))
+                    for start, length in [(count - 48, 72), (0, count)]:
+                        with self.subTest(media=media.name, cached=cached, start=start):
+                            self.assert_pcm_read(handle, pcm, start, length)
+
+    def test_matroska_opus_block_padding(self):
+        segment = self.directory / "segment.mka"
+        splice = 48624
+        self.encode_opus_bursts(segment, splice)
+        concat = self.directory / "segments.txt"
+        concat.write_text("file 'segment.mka'\nfile 'segment.mka'\n", encoding="ascii")
+        media = self.directory / "joined.mka"
+        subprocess.run([ARGS.ffmpeg, "-v", "error", "-f", "concat", "-i", str(concat), "-c", "copy",
+                        "-write_crc32", "0", str(media)], check=True, timeout=10)
+        self.check_matroska_opus_block_padding(media, splice)
+
+        # The muxer writes two 500,000 ns DiscardPadding elements (24 samples).
+        # Negating the first moves its cut from the end of the block to the beginning.
+        element = bytes.fromhex("75 A2 83")  # EBML element ID and three-byte payload size
+        trailing = element + (500_000).to_bytes(3, "big", signed=True)
+        leading = element + (-500_000).to_bytes(3, "big", signed=True)
+        data = media.read_bytes()
+        self.assertEqual(2, data.count(trailing))
+        signed = self.directory / "leading.mka"
+        signed.write_bytes(data.replace(trailing, leading, 1))
+        self.check_matroska_opus_block_padding(signed, splice)
+
+    def check_matroska_opus_block_padding(self, media, splice):
+        pcm = self.ffmpeg_samples(media, 48000)
+        self.assertEqual(97560, len(pcm))
+        index = media.with_suffix(".lwi")
+        for opening in ("fresh", "reopened", "legacy"):
+            if opening == "legacy":
+                # Older readers/writers know only the coded Length on each packet line.
+                packets, rest = index.read_bytes().split(b"</LibavReaderIndex>", 1)
+                lines = [line.split(b",", 1)[0] if line.startswith(b"Length=") else line
+                         for line in packets.split(b"\n")]
+                index.write_bytes(b"\n".join(lines) + b"</LibavReaderIndex>" + rest)
+            before = index.stat().st_mtime_ns if index.exists() else None
+            with self.opened(media, cachefile=index) as (handle, info):
+                with self.subTest(media=media.name, opening=opening, check="length"):
+                    self.assertEqual((len(pcm), 0, len(pcm)), (info.decoded_samples, info.delay_samples, info.total_samples))
+                for start, length in [(splice - 48, 48), (splice, 512), (splice + 360, 200),
+                                      (splice - 48, 512), (0, len(pcm)), (len(pcm) - 64, 80)]:
+                    with self.subTest(media=media.name, opening=opening, start=start, length=length):
+                        self.assert_pcm_read(handle, pcm, start, length)
+            if before is not None:
+                self.assertEqual(before, index.stat().st_mtime_ns)
+
     def test_ogg_vorbis_reads_match_decoded_windows(self):
         for samples, page_duration in [(48624, None), (48624, 60000), (149616, None),
                                        (1, None), (128, None), (129, None), (144, None), (704, None)]:
