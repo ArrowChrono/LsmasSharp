@@ -134,19 +134,6 @@ jobs:
           path: ${{ env.LIBDOVI_PREFIX }}
           key: ${{ steps.libdovi.outputs.cache-primary-key }}
 
-      - name: Upload lsmasnative artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: lsmasnative-win64-akarinvs
-          path: |
-            ${{ env.OUT_DIR }}/lsmasnative.dll
-            ${{ env.OUT_DIR }}/lsmasnative.pdb
-            ${{ env.OUT_DIR }}/.debug/lsmasnative.dll.debug
-            ${{ env.OUT_DIR }}/build-manifest.txt
-            ${{ env.OUT_DIR }}/libdovi-LICENSE.txt
-          include-hidden-files: true
-          if-no-files-found: error
-
       - name: Upload checksum-named release ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
