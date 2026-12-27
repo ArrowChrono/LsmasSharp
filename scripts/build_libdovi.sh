@@ -42,10 +42,15 @@ target_libdir=$(rustc --target "$RUST_TARGET" --print target-libdir)
 
 cd -- "$work/$crate"
 export CARGO_TARGET_DIR="$work/target"
-"$xclang" cargo fetch --locked --target "$RUST_TARGET" --target x86_64-unknown-linux-gnu
+targets=(--target "$RUST_TARGET")
+if [[ $RUST_TARGET == x86_64-unknown-linux-gnu ]]; then
+    export RUSTFLAGS="-C relocation-model=pic --remap-path-prefix=$work=. --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+else
+    targets+=(--target x86_64-unknown-linux-gnu)
+fi
+"$xclang" cargo fetch --locked "${targets[@]}"
 
-# The fetch prepares both xclang linkers. Cargo-c selects the Win64 target,
-# but build scripts and proc macros need the host linker and its unwind runtime.
+# Build scripts and proc macros need the host linker and its unwind runtime on both targets.
 host_linkers=("$XCLANG_CACHE_DIR"/cargo/*/x86_64-unknown-linux-gnu-linker)
 [[ ${#host_linkers[@]} == 1 && -x ${host_linkers[0]} ]] || die 'Missing xclang host linker.'
 export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER="${host_linkers[0]}"

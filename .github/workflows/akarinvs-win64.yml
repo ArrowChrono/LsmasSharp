@@ -1,4 +1,4 @@
-name: akarinvs-win64
+name: akarinvs-native
 
 on:
   workflow_dispatch:
@@ -18,11 +18,21 @@ permissions:
 
 jobs:
   build:
-    name: build static win64 akarinvs
+    name: build ${{ matrix.target }} akarinvs
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: win64
+            out: artifacts/native/win-x64-akarinvs
+          - target: linux-x64
+            out: artifacts/native/linux-x64
     env:
-      OUT_DIR: artifacts/native/win-x64-akarinvs
+      TARGET: ${{ matrix.target }}
+      OUT_DIR: ${{ matrix.out }}
+      NASM_SHA256: a611d0d8f35d49e8c9f4b76ff6ef77fba2183ef1b46d0699431a848ba8d2cb46
       SAVE_CACHES: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
 
     outputs:
@@ -39,7 +49,7 @@ jobs:
         run: python3 scripts/test_native_build.py
 
       - name: Read pinned build inputs
-        run: python3 scripts/build_akarin_native.py --github-env >> "$GITHUB_ENV"
+        run: python3 scripts/build_akarin_native.py --target "$TARGET" --github-env >> "$GITHUB_ENV"
 
       - name: Restore pinned tool downloads and Rust toolchain
         id: tools
@@ -53,15 +63,20 @@ jobs:
       - name: Prepare xclang, Rust and native build tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends meson ninja-build nasm pkgconf llvm
+          sudo apt-get install -y --no-install-recommends meson ninja-build pkgconf llvm
+          # NASM 2.16 and 3.01 produce different FFmpeg and dav1d objects.
+          curl -fsSL --retry 3 https://archive.ubuntu.com/ubuntu/pool/universe/n/nasm/nasm_3.01-1_amd64.deb -o "$RUNNER_TEMP/nasm.deb"
+          echo "$NASM_SHA256  $RUNNER_TEMP/nasm.deb" | sha256sum --check
+          dpkg-deb -x "$RUNNER_TEMP/nasm.deb" "$RUNNER_TEMP/nasm"
           bash scripts/setup_native_toolchain.sh "$RUNNER_TEMP/lsmas-toolchain"
+          echo "$RUNNER_TEMP/nasm/usr/bin" >> "$GITHUB_PATH"
 
       - name: Restore FFmpeg, dav1d and zlib
         id: ffmpeg
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.FFMPEG_PREFIX }}
-          key: ffmpeg-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_BUILD_KEY }}
+          key: ffmpeg-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.FFMPEG_BUILD_KEY }}-${{ env.NASM_SHA256 }}
 
       - name: Restore source-built libdovi
         id: libdovi
@@ -71,9 +86,10 @@ jobs:
           key: libdovi-akarinvs-${{ runner.os }}-${{ runner.arch }}-${{ env.LIBDOVI_BUILD_KEY }}
 
       - name: Build lsmasnative
-        run: python3 scripts/build_akarin_native.py --release --out-dir "$OUT_DIR"
+        run: python3 scripts/build_akarin_native.py --target "$TARGET" --release --out-dir "$OUT_DIR"
 
       - name: Verify imports, debug symbols and release ZIP
+        if: matrix.target == 'win64'
         id: verify
         shell: bash
         run: |
@@ -98,7 +114,7 @@ jobs:
           symbols=$(llvm-objdump -h .debug/lsmasnative.dll.debug)
           grep -F '.debug_info' <<< "$symbols"
           # GNU objdump follows the debuglink only when the companion CRC matches.
-          debuglink=$(LC_ALL=C DEBUGINFOD_URLS= objdump --dwarf=links,follow-links lsmasnative.dll)
+          debuglink=$(LC_ALL=C DEBUGINFOD_URLS='' objdump --dwarf=links,follow-links lsmasnative.dll)
           grep -F 'Found separate debug info file: .debug/lsmasnative.dll.debug' <<< "$debuglink"
           codeview=$(llvm-readobj --coff-debug-directory lsmasnative.dll)
           pdb=$(llvm-pdbutil dump --summary lsmasnative.pdb)
@@ -113,8 +129,23 @@ jobs:
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
+      - name: Package, relink and test the extracted Linux release
+        if: matrix.target == 'linux-x64'
+        id: linux
+        shell: bash
+        run: |
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -czf "$RUNNER_TEMP/release.tar.gz" -C "$OUT_DIR" .
+          sha=$(sha256sum "$RUNNER_TEMP/release.tar.gz" | cut -d' ' -f1)
+          archive="lsmasnative-linux-x64-akarinvs_${sha:0:16}.tar.gz"
+          mv "$RUNNER_TEMP/release.tar.gz" "$OUT_DIR/$archive"
+          sudo apt-get install -y --no-install-recommends libx264-dev
+          bash scripts/test_linux_release.sh "$OUT_DIR/$archive"
+          echo "$sha  $archive"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
       - name: Save pinned tool downloads and Rust toolchain
-        if: env.SAVE_CACHES == 'true' && steps.tools.outputs.cache-hit != 'true'
+        if: matrix.target == 'win64' && env.SAVE_CACHES == 'true' && steps.tools.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *tool-cache-paths
@@ -134,10 +165,10 @@ jobs:
           path: ${{ env.LIBDOVI_PREFIX }}
           key: ${{ steps.libdovi.outputs.cache-primary-key }}
 
-      - name: Upload checksum-named release ZIP
+      - name: Upload checksum-named release archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ env.OUT_DIR }}/${{ steps.verify.outputs.archive }}
+          path: ${{ env.OUT_DIR }}/${{ steps.verify.outputs.archive || steps.linux.outputs.archive }}
           archive: false
           if-no-files-found: error
 

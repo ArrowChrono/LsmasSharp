@@ -73,6 +73,19 @@ class NativeBuildTests(unittest.TestCase):
         self.assertNotEqual(env["FFMPEG_BUILD_KEY"], env["LIBDOVI_BUILD_KEY"])
         self.assertNotEqual(env["FFMPEG_PREFIX"], env["LIBDOVI_PREFIX"])
 
+    def test_linux_ci_shares_xclang_but_not_target_archives(self):
+        def recipe(target):
+            lines = subprocess.check_output([build.sys.executable, build.__file__, "--target", target, "--github-env"], text=True)
+            return dict(line.split("=", 1) for line in lines.splitlines())
+
+        linux, windows = recipe("linux-x64"), recipe("win64")
+        for key in ("XCLANG_VERSION", "XCLANG_SHA256", "LLVM_VERSION", "NATIVE_TOOLCHAIN_KEY", "FFMPEG_COMMIT"):
+            self.assertEqual(windows[key], linux[key])
+        self.assertEqual("x86_64-unknown-linux-gnu", linux["C_TARGET"])
+        self.assertEqual(linux["C_TARGET"], linux["RUST_TARGET"])
+        for key in ("FFMPEG_PREFIX", "LIBDOVI_PREFIX", "FFMPEG_BUILD_KEY", "LIBDOVI_BUILD_KEY"):
+            self.assertNotEqual(windows[key], linux[key])
+
     def test_toolchain_cache_tracks_tools_independently_of_native_sources(self):
         original = common.build_key(build.toolchain_inputs())
         for pin in ("XCLANG_VERSION", "XCLANG_SHA256", "RUST_VERSION", "RUST_TARGET", "CARGO_C_VERSION", "CARGO_C_SHA256"):
@@ -141,7 +154,8 @@ class NativeBuildTests(unittest.TestCase):
     def test_ffmpeg_only_builds_and_reuses_a_patched_prefix_without_rust(self):
         prefix = self.root / "build-deps/ffmpeg"
 
-        def build_libraries(script, stage, jobs, repo, commit, mov, seek, dav1d, zlib):
+        def build_libraries(script, stage, jobs, repo, commit, mov, seek, dav1d, zlib, *, pins):
+            self.assertEqual("x86_64-w64-mingw32", pins["C_TARGET"])
             self.assertFalse(prefix.exists())
             self.assertEqual((build.FFMPEG_SCRIPT, 2, build.FFMPEG_COMMIT), (script, jobs, commit))
             self.assertEqual((build.FFMPEG_PATCH, build.SEEK_PATCH), (mov, seek))
@@ -192,7 +206,8 @@ class NativeBuildTests(unittest.TestCase):
     def test_dovi_cache_verifies_library_header_and_license_before_reuse(self):
         prefix = self.root / "build-deps/libdovi"
 
-        def install(script, archive, stage, jobs):
+        def install(script, archive, stage, jobs, *, pins):
+            self.assertEqual("x86_64-pc-windows-gnullvm", pins["RUST_TARGET"])
             for name in build.DOVI_FILES:
                 (stage / name).parent.mkdir(parents=True, exist_ok=True)
                 (stage / name).write_bytes(name.encode())

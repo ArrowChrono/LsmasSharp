@@ -1,0 +1,11 @@
+{
+    global:
+        lsmas_get_api_version;
+        lsmas_get_versions_json_utf8;
+        lsmas_probe_streams_json_utf8;
+        lsmas_video_*;
+        lsmas_audio_*;
+        lsmas_av_*;
+        lsmas_free;
+    local: *;
+};
